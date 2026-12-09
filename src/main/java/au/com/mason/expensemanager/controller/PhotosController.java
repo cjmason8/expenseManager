@@ -47,10 +47,13 @@ public class PhotosController {
 	@PostMapping(value = "/photos/upload", consumes = {"multipart/form-data"}, produces = "application/json")
 	List<DocumentDto> upload(@RequestPart("files") List<MultipartFile> files,
 		@RequestParam(value = "relativePaths", required = false) List<String> relativePaths,
-		@RequestParam(value = "metaDataChunk", required = false) String metaDataChunk) throws Exception {
-		LOGGER.info("entering PhotosController upload - files=" + (files == null ? 0 : files.size()));
+		@RequestParam(value = "metaDataChunk", required = false) String metaDataChunk,
+		@RequestParam(value = "applyFolderFromToPhotos", required = false, defaultValue = "false") boolean applyFolderFromToPhotos)
+		throws Exception {
+		LOGGER.info("entering PhotosController upload - files=" + (files == null ? 0 : files.size())
+			+ " applyFolderFromToPhotos=" + applyFolderFromToPhotos);
 		List<DocumentDto> uploaded = photoService.upload(files == null ? new ArrayList<>() : files, relativePaths,
-			metaDataChunk);
+			metaDataChunk, applyFolderFromToPhotos);
 		LOGGER.info("leaving PhotosController upload - uploaded=" + uploaded.size());
 		return uploaded;
 	}

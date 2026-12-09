@@ -149,6 +149,11 @@ public class PhotoService {
 
 	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk)
 		throws Exception {
+		return upload(files, relativePaths, metaDataChunk, false);
+	}
+
+	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk,
+		boolean applyFolderFromToPhotos) throws Exception {
 		if (files == null || files.isEmpty()) {
 			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
@@ -211,7 +216,7 @@ public class PhotoService {
 			ensureIntermediateFolders(relativePath);
 			String parentFolderPath = resolveParentFolderPath(relativePath);
 
-			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes);
+			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes, applyFolderFromToPhotos);
 			String fileName = fileNames.get(i);
 			String contentType = contentTypes.get(i);
 
@@ -418,13 +423,27 @@ public class PhotoService {
 
 	/**
 	 * Loose photos get the upload form metadata. Folder uploads keep
-	 * place/name/people on the folder; each photo gets its own EXIF capture date
-	 * when present (overrides inherited folder date range).
+	 * place/name/people on the folder. When the user changes folder From/To, each
+	 * photo is stamped with that From day; otherwise each photo keeps its own EXIF
+	 * capture date when present.
 	 */
-	private Map<String, Object> buildFileMeta(Map<String, Object> uploadMeta, boolean hasFolderPaths, byte[] bytes) {
+	private Map<String, Object> buildFileMeta(Map<String, Object> uploadMeta, boolean hasFolderPaths, byte[] bytes,
+		boolean applyFolderFromToPhotos) {
 		Map<String, Object> fileMeta = new LinkedHashMap<>();
 		if (!hasFolderPaths && uploadMeta != null && !uploadMeta.isEmpty()) {
 			fileMeta.putAll(uploadMeta);
+		}
+
+		if (hasFolderPaths && applyFolderFromToPhotos) {
+			Optional<LocalDate> folderFrom = PhotoDateMetadata.readDate(uploadMeta, PhotoDateMetadata.DATE_FROM_KEY);
+			Optional<LocalDate> folderTo = PhotoDateMetadata.readDate(uploadMeta, PhotoDateMetadata.DATE_TO_KEY);
+			Optional<LocalDate> applied = folderFrom.isPresent() ? folderFrom : folderTo;
+			if (applied.isPresent()) {
+				String iso = applied.get().toString();
+				fileMeta.put(PhotoDateMetadata.DATE_FROM_KEY, iso);
+				fileMeta.put(PhotoDateMetadata.DATE_TO_KEY, iso);
+				return fileMeta;
+			}
 		}
 
 		boolean formHasDates = fileMeta.containsKey(PhotoDateMetadata.DATE_FROM_KEY)
