@@ -22,6 +22,7 @@ class ImageThumbnailsTest {
 		assertTrue(ImageThumbnails.isAllowedImage(null, "photo.JPEG"));
 		assertFalse(ImageThumbnails.isAllowedImage("image/heic", "a.heic"));
 		assertFalse(ImageThumbnails.isAllowedImage("application/pdf", "a.pdf"));
+		assertFalse(ImageThumbnails.isAllowedImage("video/mp4", "a.mp4"));
 	}
 
 	@Test

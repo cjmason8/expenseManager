@@ -21,34 +21,53 @@ public final class ImageThumbnails {
 	public static final String THUMB_SUFFIX = "_thumb.jpg";
 	public static final String THUMB_CONTENT_TYPE = "image/jpeg";
 
-	private static final Set<String> ALLOWED_CONTENT_TYPES = Set.of("image/jpeg", "image/jpg", "image/png",
+	private static final Set<String> ALLOWED_IMAGE_CONTENT_TYPES = Set.of("image/jpeg", "image/jpg", "image/png",
 		"image/webp");
 
-	private static final Set<String> ALLOWED_EXTENSIONS = Set.of("jpg", "jpeg", "png", "webp");
+	private static final Set<String> ALLOWED_IMAGE_EXTENSIONS = Set.of("jpg", "jpeg", "png", "webp");
+
+	private static final Set<String> ALLOWED_VIDEO_CONTENT_TYPES = Set.of("video/mp4");
+
+	private static final Set<String> ALLOWED_VIDEO_EXTENSIONS = Set.of("mp4");
 
 	private ImageThumbnails() {
 	}
 
 	public static boolean isAllowedImage(String contentType, String fileName) {
+		return matches(contentType, fileName, ALLOWED_IMAGE_CONTENT_TYPES, ALLOWED_IMAGE_EXTENSIONS);
+	}
+
+	public static boolean isAllowedVideo(String contentType, String fileName) {
+		return matches(contentType, fileName, ALLOWED_VIDEO_CONTENT_TYPES, ALLOWED_VIDEO_EXTENSIONS);
+	}
+
+	public static boolean isAllowedMedia(String contentType, String fileName) {
+		return isAllowedImage(contentType, fileName) || isAllowedVideo(contentType, fileName);
+	}
+
+	private static boolean matches(String contentType, String fileName, Set<String> contentTypes,
+		Set<String> extensions) {
 		if (contentType != null) {
 			String normalized = contentType.trim().toLowerCase(Locale.ROOT);
 			int semi = normalized.indexOf(';');
 			if (semi >= 0) {
 				normalized = normalized.substring(0, semi).trim();
 			}
-			if (ALLOWED_CONTENT_TYPES.contains(normalized)) {
+			if (contentTypes.contains(normalized)) {
 				return true;
 			}
 		}
 		String extension = extensionOf(fileName);
-		return extension != null && ALLOWED_EXTENSIONS.contains(extension);
+		return extension != null && extensions.contains(extension);
 	}
 
 	public static Optional<byte[]> createJpegThumbnail(byte[] imageBytes) throws IOException {
-		BufferedImage source = readImage(imageBytes);
-		if (source == null) {
+		BufferedImage decoded = readImage(imageBytes);
+		if (decoded == null) {
 			return Optional.empty();
 		}
+		int orientation = ImageOrientations.readOrientation(imageBytes);
+		BufferedImage source = ImageOrientations.applyOrientation(decoded, orientation);
 		int width = source.getWidth();
 		int height = source.getHeight();
 		if (width <= 0 || height <= 0) {

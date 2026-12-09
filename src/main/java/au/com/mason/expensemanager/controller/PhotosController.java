@@ -64,11 +64,12 @@ public class PhotosController {
 	}
 
 	@GetMapping(value = "/photos/folders/{id}/photos", produces = "application/json")
-	List<DocumentDto> listFolderPhotos(@PathVariable UUID id) throws Exception {
+	PhotoSearchResultsDto listFolderPhotos(@PathVariable UUID id) throws Exception {
 		LOGGER.info("entering PhotosController listFolderPhotos - " + id);
-		List<DocumentDto> photos = photoService.listPhotosInFolder(id);
-		LOGGER.info("leaving PhotosController listFolderPhotos - photos=" + photos.size());
-		return photos;
+		PhotoSearchResultsDto media = photoService.listMediaInFolder(id);
+		LOGGER.info("leaving PhotosController listFolderPhotos - photos=" + media.getPhotos().size() + " videos="
+			+ media.getVideos().size());
+		return media;
 	}
 
 	@GetMapping(value = "/photos/{id}/thumbnail")

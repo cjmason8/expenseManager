@@ -24,6 +24,8 @@ import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.SearchParamsDto;
 import au.com.mason.expensemanager.mapper.DocumentMapper;
+import au.com.mason.expensemanager.util.ImageCaptureDates;
+import au.com.mason.expensemanager.util.ImageOrientations;
 import au.com.mason.expensemanager.util.ImageThumbnails;
 import au.com.mason.expensemanager.util.PhotoDateMetadata;
 import au.com.mason.expensemanager.util.S3Keys;
@@ -77,27 +79,32 @@ public class PhotoService {
 		List<DocumentDto> folderDtos = matchedFolders.stream().map(this::toDto)
 			.sorted(Comparator.comparing(DocumentDto::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
 
-		List<DocumentDto> photoDtos = matched.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
-			.filter(doc -> !isUnderAnyFolder(doc.getFolderPath(), matchedFolderPaths)).map(this::toDto)
-			.sorted(Comparator.comparing(DocumentDto::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
+		List<Document> looseMedia = matched.stream().filter(doc -> !doc.isFolder()).filter(this::isMediaDocument)
+			.filter(doc -> !isUnderAnyFolder(doc.getFolderPath(), matchedFolderPaths))
+			.sorted(Comparator.comparing(Document::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
 
-		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos));
+		List<DocumentDto> photoDtos = looseMedia.stream().filter(this::isImageDocument).map(this::toDto).toList();
+		List<DocumentDto> videoDtos = looseMedia.stream().filter(this::isVideoDocument).map(this::toDto).toList();
+
+		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos),
+			new ArrayList<>(videoDtos));
 	}
 
 	/**
 	 * Recent uploads collapse album contents to the top-level folder under the
-	 * photos root. Loose photos uploaded directly under the root still appear as
-	 * photos.
+	 * photos root. Loose photos/videos uploaded directly under the root still
+	 * appear as media.
 	 */
 	private PhotoSearchResultsDto recentUploads() {
 		List<Document> recentFiles = documentDao.findRecentFilesUnderFolderPath(PHOTOS_ROOT, RECENT_UPLOAD_SCAN_LIMIT);
 		List<Document> orderedFolders = new ArrayList<>();
 		List<Document> orderedLoosePhotos = new ArrayList<>();
+		List<Document> orderedLooseVideos = new ArrayList<>();
 		LinkedHashMap<UUID, Boolean> seenFolders = new LinkedHashMap<>();
 		int itemCount = 0;
 
 		for (Document file : recentFiles) {
-			if (!isImageDocument(file) || itemCount >= RECENT_UPLOAD_LIMIT) {
+			if (!isMediaDocument(file) || itemCount >= RECENT_UPLOAD_LIMIT) {
 				if (itemCount >= RECENT_UPLOAD_LIMIT) {
 					break;
 				}
@@ -105,7 +112,11 @@ public class PhotoService {
 			}
 			String parent = S3Keys.toUiFolderPath(file.getFolderPath());
 			if (PHOTOS_ROOT.equals(parent)) {
-				orderedLoosePhotos.add(file);
+				if (isVideoDocument(file)) {
+					orderedLooseVideos.add(file);
+				} else {
+					orderedLoosePhotos.add(file);
+				}
 				itemCount++;
 				continue;
 			}
@@ -128,15 +139,18 @@ public class PhotoService {
 
 		documentService.hydrateDocuments(orderedFolders);
 		documentService.hydrateDocuments(orderedLoosePhotos);
+		documentService.hydrateDocuments(orderedLooseVideos);
 		List<DocumentDto> folderDtos = orderedFolders.stream().map(this::toDto).toList();
 		List<DocumentDto> photoDtos = orderedLoosePhotos.stream().map(this::toDto).toList();
-		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos));
+		List<DocumentDto> videoDtos = orderedLooseVideos.stream().map(this::toDto).toList();
+		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos),
+			new ArrayList<>(videoDtos));
 	}
 
 	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk)
 		throws Exception {
 		if (files == null || files.isEmpty()) {
-			throw new IllegalArgumentException("At least one photo file is required");
+			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
 		ensurePhotosRoot();
 
@@ -144,11 +158,43 @@ public class PhotoService {
 		boolean hasFolderPaths = relativePaths != null
 			&& relativePaths.stream().anyMatch(path -> path != null && path.contains("/"));
 
-		if (hasFolderPaths && uploadMeta != null && !uploadMeta.isEmpty()) {
-			for (String relativePath : relativePaths) {
-				String topFolder = topLevelFolder(relativePath);
-				if (topFolder != null) {
-					documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, uploadMeta);
+		List<byte[]> fileBytes = new ArrayList<>(files.size());
+		List<String> contentTypes = new ArrayList<>(files.size());
+		List<String> fileNames = new ArrayList<>(files.size());
+		for (MultipartFile file : files) {
+			if (file == null || file.isEmpty()) {
+				fileBytes.add(null);
+				contentTypes.add(null);
+				fileNames.add(null);
+				continue;
+			}
+			validateMedia(file);
+			byte[] bytes = file.getBytes();
+			String contentType = file.getContentType();
+			String fileName = file.getOriginalFilename();
+			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+				ImageOrientations.NormalizedImage normalized = ImageOrientations.normalize(bytes, contentType);
+				bytes = normalized.bytes();
+				contentType = normalized.contentType();
+				if (normalized.changed() && fileName != null && !fileName.toLowerCase(Locale.ROOT).endsWith(".jpg")
+					&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpeg")) {
+					int dot = fileName.lastIndexOf('.');
+					fileName = (dot > 0 ? fileName.substring(0, dot) : fileName) + ".jpg";
+				}
+			}
+			fileBytes.add(bytes);
+			contentTypes.add(contentType);
+			fileNames.add(fileName);
+		}
+
+		if (hasFolderPaths) {
+			Map<String, Object> folderMeta = buildFolderMeta(uploadMeta, fileBytes);
+			if (folderMeta != null && !folderMeta.isEmpty()) {
+				for (String relativePath : relativePaths) {
+					String topFolder = topLevelFolder(relativePath);
+					if (topFolder != null) {
+						documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
+					}
 				}
 			}
 		}
@@ -156,32 +202,34 @@ public class PhotoService {
 		List<DocumentDto> uploaded = new ArrayList<>();
 		for (int i = 0; i < files.size(); i++) {
 			MultipartFile file = files.get(i);
-			if (file == null || file.isEmpty()) {
+			byte[] bytes = i < fileBytes.size() ? fileBytes.get(i) : null;
+			if (file == null || file.isEmpty() || bytes == null) {
 				continue;
 			}
-			validateImage(file);
 
 			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
 			ensureIntermediateFolders(relativePath);
 			String parentFolderPath = resolveParentFolderPath(relativePath);
 
-			Map<String, Object> fileMeta = null;
-			if (!hasFolderPaths && uploadMeta != null && !uploadMeta.isEmpty()) {
-				fileMeta = uploadMeta;
-			}
+			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes);
+			String fileName = fileNames.get(i);
+			String contentType = contentTypes.get(i);
 
-			Document saved = documentService.createPhotoInFolder(parentFolderPath, file, fileMeta);
-			storeThumbnail(saved, file.getBytes());
+			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
+				fileMeta);
+			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+				storeThumbnail(saved, bytes);
+			}
 			uploaded.add(toDto(saved));
 		}
 
 		if (uploaded.isEmpty()) {
-			throw new IllegalArgumentException("At least one photo file is required");
+			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
 		return uploaded;
 	}
 
-	public List<DocumentDto> listPhotosInFolder(String folderPath) {
+	public PhotoSearchResultsDto listMediaInFolder(String folderPath) {
 		String folder = S3Keys.toUiFolderPath(folderPath);
 		if (folder == null || folder.isBlank()) {
 			throw new IllegalArgumentException("Folder path is required");
@@ -191,12 +239,14 @@ public class PhotoService {
 		}
 		List<Document> candidates = documentDao.findUnderFolderPath(folder);
 		documentService.hydrateDocuments(candidates);
-		return candidates.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
-			.sorted(Comparator.comparing(Document::getFileName, String.CASE_INSENSITIVE_ORDER)).map(this::toDto)
-			.toList();
+		List<Document> media = candidates.stream().filter(doc -> !doc.isFolder()).filter(this::isMediaDocument)
+			.sorted(Comparator.comparing(Document::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
+		List<DocumentDto> photos = media.stream().filter(this::isImageDocument).map(this::toDto).toList();
+		List<DocumentDto> videos = media.stream().filter(this::isVideoDocument).map(this::toDto).toList();
+		return new PhotoSearchResultsDto(new ArrayList<>(), new ArrayList<>(photos), new ArrayList<>(videos));
 	}
 
-	public List<DocumentDto> listPhotosInFolder(UUID folderId) throws Exception {
+	public PhotoSearchResultsDto listMediaInFolder(UUID folderId) throws Exception {
 		Document folder = documentService.getById(folderId);
 		if (folder == null) {
 			throw new IllegalArgumentException("Folder not found");
@@ -208,7 +258,7 @@ public class PhotoService {
 		String fullPath = (parent == null || parent.isBlank())
 			? folder.getFileName()
 			: parent + "/" + folder.getFileName();
-		return listPhotosInFolder(fullPath);
+		return listMediaInFolder(fullPath);
 	}
 
 	public DocumentDto createDirectory(DocumentDto directoryDto) throws Exception {
@@ -235,22 +285,30 @@ public class PhotoService {
 		if (!isUnderPhotosRoot(document.getFolderPath())) {
 			throw new IllegalArgumentException("Document is not a photo");
 		}
+		if (isVideoDocument(document)) {
+			throw new IllegalArgumentException("Videos do not have image thumbnails");
+		}
 
 		String originalKey = document.getFilePath();
 		String thumbKey = ImageThumbnails.thumbnailKey(originalKey);
 		if (s3Service.objectExists(thumbKey)) {
 			return s3Service.getObjectAsBytes(thumbKey);
 		}
-		return s3Service.getObjectAsBytes(originalKey);
+		byte[] original = s3Service.getObjectAsBytes(originalKey);
+		Optional<byte[]> generated = ImageThumbnails.createJpegThumbnail(original);
+		return generated.orElse(original);
 	}
 
 	public String getThumbnailContentType(UUID id) throws Exception {
 		Document document = documentService.getById(id);
+		if (isVideoDocument(document)) {
+			return "application/octet-stream";
+		}
 		String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
 		if (s3Service.objectExists(thumbKey)) {
 			return ImageThumbnails.THUMB_CONTENT_TYPE;
 		}
-		return contentTypeForFileName(document.getFileName());
+		return ImageThumbnails.THUMB_CONTENT_TYPE;
 	}
 
 	private void storeThumbnail(Document saved, byte[] imageBytes) {
@@ -313,11 +371,72 @@ public class PhotoService {
 		return normalized.substring(0, slash);
 	}
 
-	private void validateImage(MultipartFile file) {
-		if (!ImageThumbnails.isAllowedImage(file.getContentType(), file.getOriginalFilename())) {
+	private void validateMedia(MultipartFile file) {
+		if (!ImageThumbnails.isAllowedMedia(file.getContentType(), file.getOriginalFilename())) {
 			throw new IllegalArgumentException(
-				"Only JPEG, PNG, and WebP photos are supported: " + file.getOriginalFilename());
+				"Only JPEG, PNG, WebP photos and MP4 videos are supported: " + file.getOriginalFilename());
 		}
+	}
+
+	/**
+	 * Folder metadata from the upload form, with From/To filled from EXIF capture
+	 * dates when the form omitted them.
+	 */
+	private Map<String, Object> buildFolderMeta(Map<String, Object> uploadMeta, List<byte[]> fileBytes) {
+		Map<String, Object> folderMeta = new LinkedHashMap<>();
+		if (uploadMeta != null) {
+			folderMeta.putAll(uploadMeta);
+		}
+		boolean formHasDates = folderMeta.containsKey(PhotoDateMetadata.DATE_FROM_KEY)
+			|| folderMeta.containsKey(PhotoDateMetadata.DATE_TO_KEY);
+		if (!formHasDates) {
+			LocalDate earliest = null;
+			LocalDate latest = null;
+			for (byte[] bytes : fileBytes) {
+				if (bytes == null) {
+					continue;
+				}
+				Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(bytes);
+				if (capture.isEmpty()) {
+					continue;
+				}
+				LocalDate date = capture.get();
+				if (earliest == null || date.isBefore(earliest)) {
+					earliest = date;
+				}
+				if (latest == null || date.isAfter(latest)) {
+					latest = date;
+				}
+			}
+			if (earliest != null) {
+				folderMeta.put(PhotoDateMetadata.DATE_FROM_KEY, earliest.toString());
+				folderMeta.put(PhotoDateMetadata.DATE_TO_KEY, latest.toString());
+			}
+		}
+		return folderMeta.isEmpty() ? null : folderMeta;
+	}
+
+	/**
+	 * Loose photos get the upload form metadata. Folder uploads keep
+	 * place/name/people on the folder; each photo gets its own EXIF capture date
+	 * when present (overrides inherited folder date range).
+	 */
+	private Map<String, Object> buildFileMeta(Map<String, Object> uploadMeta, boolean hasFolderPaths, byte[] bytes) {
+		Map<String, Object> fileMeta = new LinkedHashMap<>();
+		if (!hasFolderPaths && uploadMeta != null && !uploadMeta.isEmpty()) {
+			fileMeta.putAll(uploadMeta);
+		}
+
+		boolean formHasDates = fileMeta.containsKey(PhotoDateMetadata.DATE_FROM_KEY)
+			|| fileMeta.containsKey(PhotoDateMetadata.DATE_TO_KEY);
+		Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(bytes);
+		if (capture.isPresent() && (hasFolderPaths || !formHasDates)) {
+			String iso = capture.get().toString();
+			fileMeta.put(PhotoDateMetadata.DATE_FROM_KEY, iso);
+			fileMeta.put(PhotoDateMetadata.DATE_TO_KEY, iso);
+		}
+
+		return fileMeta.isEmpty() ? null : fileMeta;
 	}
 
 	private List<Document> filterMatches(List<Document> candidates, SearchParamsDto searchParamsDto,
@@ -410,6 +529,14 @@ public class PhotoService {
 		return ImageThumbnails.isAllowedImage(null, document.getFileName());
 	}
 
+	private boolean isVideoDocument(Document document) {
+		return ImageThumbnails.isAllowedVideo(null, document.getFileName());
+	}
+
+	private boolean isMediaDocument(Document document) {
+		return isImageDocument(document) || isVideoDocument(document);
+	}
+
 	private static String folderFullPath(Document folder) {
 		return S3Keys.toUiFolderPath(folder.getFolderPath() + "/" + folder.getFileName());
 	}
@@ -434,6 +561,9 @@ public class PhotoService {
 			return "application/octet-stream";
 		}
 		String lower = fileName.toLowerCase(Locale.ROOT);
+		if (lower.endsWith(".mp4")) {
+			return "video/mp4";
+		}
 		if (lower.endsWith(".png")) {
 			return "image/png";
 		}

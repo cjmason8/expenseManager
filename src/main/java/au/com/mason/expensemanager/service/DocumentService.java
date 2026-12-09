@@ -125,12 +125,17 @@ public class DocumentService {
 
 	public Document createPhotoInFolder(String parentFolderPath, MultipartFile file, Map<String, Object> extraMetaData)
 		throws Exception {
-		byte[] bytes = file.getBytes();
+		return createPhotoInFolder(parentFolderPath, file.getOriginalFilename(), file.getBytes(), file.getContentType(),
+			extraMetaData);
+	}
+
+	public Document createPhotoInFolder(String parentFolderPath, String originalFileName, byte[] bytes,
+		String contentType, Map<String, Object> extraMetaData) throws Exception {
 		String parent = S3Keys.toUiFolderPath(parentFolderPath);
 		ensureFolderPathExists(parent);
 
 		Document document = new Document();
-		String originalName = file.getOriginalFilename();
+		String originalName = basename(originalFileName);
 		document.setFileName(originalName);
 		document.setOriginalFileName(originalName);
 		document.setFolderPath(parent);
@@ -145,7 +150,7 @@ public class DocumentService {
 
 		Document saved = documentDao.create(document);
 		persistMetadata(saved);
-		s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parent), saved.getId(), bytes, file.getContentType());
+		s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parent), saved.getId(), bytes, contentType);
 		saved.setOriginalFileName(originalName);
 		hydrateDocument(saved);
 		return saved;
@@ -540,5 +545,14 @@ public class DocumentService {
 	/** Maps UI / DB folder paths to an S3 key prefix within the bucket. */
 	public String toBucketKey(String uiPathOrKey) {
 		return S3Keys.toBucketPrefix(uiPathOrKey);
+	}
+
+	static String basename(String fileName) {
+		if (fileName == null || fileName.isBlank()) {
+			return fileName;
+		}
+		String normalized = fileName.replace('\\', '/');
+		int slash = normalized.lastIndexOf('/');
+		return slash >= 0 ? normalized.substring(slash + 1) : normalized;
 	}
 }

@@ -7,13 +7,19 @@ public class PhotoSearchResultsDto {
 
 	private List<DocumentDto> folders = new ArrayList<>();
 	private List<DocumentDto> photos = new ArrayList<>();
+	private List<DocumentDto> videos = new ArrayList<>();
 
 	public PhotoSearchResultsDto() {
 	}
 
 	public PhotoSearchResultsDto(List<DocumentDto> folders, List<DocumentDto> photos) {
-		this.folders = folders;
-		this.photos = photos;
+		this(folders, photos, new ArrayList<>());
+	}
+
+	public PhotoSearchResultsDto(List<DocumentDto> folders, List<DocumentDto> photos, List<DocumentDto> videos) {
+		this.folders = folders != null ? folders : new ArrayList<>();
+		this.photos = photos != null ? photos : new ArrayList<>();
+		this.videos = videos != null ? videos : new ArrayList<>();
 	}
 
 	public List<DocumentDto> getFolders() {
@@ -30,5 +36,13 @@ public class PhotoSearchResultsDto {
 
 	public void setPhotos(List<DocumentDto> photos) {
 		this.photos = photos;
+	}
+
+	public List<DocumentDto> getVideos() {
+		return videos;
+	}
+
+	public void setVideos(List<DocumentDto> videos) {
+		this.videos = videos;
 	}
 }
