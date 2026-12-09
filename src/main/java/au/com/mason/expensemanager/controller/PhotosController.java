@@ -1,0 +1,84 @@
+package au.com.mason.expensemanager.controller;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RequestPart;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
+
+import au.com.mason.expensemanager.dto.DocumentDto;
+import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
+import au.com.mason.expensemanager.dto.SearchParamsDto;
+import au.com.mason.expensemanager.service.PhotoService;
+
+@RestController
+public class PhotosController {
+
+	private static final Logger LOGGER = LogManager.getLogger(PhotosController.class);
+
+	private final PhotoService photoService;
+
+	public PhotosController(PhotoService photoService) {
+		this.photoService = photoService;
+	}
+
+	@PostMapping(value = "/photos/search", produces = "application/json", consumes = "application/json")
+	PhotoSearchResultsDto search(@RequestBody SearchParamsDto searchParamsDto) throws Exception {
+		LOGGER.info("entering PhotosController search");
+		PhotoSearchResultsDto results = photoService.search(searchParamsDto);
+		LOGGER.info("leaving PhotosController search - folders=" + results.getFolders().size() + " photos="
+			+ results.getPhotos().size());
+		return results;
+	}
+
+	@PostMapping(value = "/photos/upload", consumes = {"multipart/form-data"}, produces = "application/json")
+	List<DocumentDto> upload(@RequestPart("files") List<MultipartFile> files,
+		@RequestParam(value = "relativePaths", required = false) List<String> relativePaths,
+		@RequestParam(value = "metaDataChunk", required = false) String metaDataChunk) throws Exception {
+		LOGGER.info("entering PhotosController upload - files=" + (files == null ? 0 : files.size()));
+		List<DocumentDto> uploaded = photoService.upload(files == null ? new ArrayList<>() : files, relativePaths,
+			metaDataChunk);
+		LOGGER.info("leaving PhotosController upload - uploaded=" + uploaded.size());
+		return uploaded;
+	}
+
+	@PostMapping(value = "/photos/directories", produces = "application/json", consumes = "application/json")
+	DocumentDto createDirectory(@RequestBody DocumentDto directory) throws Exception {
+		LOGGER.info("entering PhotosController createDirectory - " + directory.getFileName());
+		DocumentDto created = photoService.createDirectory(directory);
+		LOGGER.info("leaving PhotosController createDirectory - " + created.getId());
+		return created;
+	}
+
+	@GetMapping(value = "/photos/folders/{id}/photos", produces = "application/json")
+	List<DocumentDto> listFolderPhotos(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController listFolderPhotos - " + id);
+		List<DocumentDto> photos = photoService.listPhotosInFolder(id);
+		LOGGER.info("leaving PhotosController listFolderPhotos - photos=" + photos.size());
+		return photos;
+	}
+
+	@GetMapping(value = "/photos/{id}/thumbnail")
+	ResponseEntity<byte[]> thumbnail(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController thumbnail - " + id);
+		byte[] body = photoService.getThumbnailBytes(id);
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.parseMediaType(photoService.getThumbnailContentType(id)));
+		headers.setCacheControl("private, max-age=86400");
+		LOGGER.info("leaving PhotosController thumbnail - " + id);
+		return new ResponseEntity<>(body, headers, HttpStatus.OK);
+	}
+}

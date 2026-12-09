@@ -1,10 +1,12 @@
 package au.com.mason.expensemanager.domain;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -14,6 +16,7 @@ import jakarta.persistence.NamedQuery;
 import jakarta.persistence.Table;
 import jakarta.persistence.Transient;
 
+import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.JdbcType;
 
 import au.com.mason.expensemanager.hibernate.DocumentUuidJdbcType;
@@ -40,6 +43,10 @@ public class Document {
 	private String folderPath;
 	private boolean isFolder;
 	private boolean isArchived;
+
+	@CreationTimestamp
+	@Column(name = "created")
+	private LocalDateTime created;
 
 	@Transient
 	private List<EntityMetadata> entityMetadata = new ArrayList<>();
@@ -96,6 +103,14 @@ public class Document {
 
 	public void setArchived(boolean isArchived) {
 		this.isArchived = isArchived;
+	}
+
+	public LocalDateTime getCreated() {
+		return created;
+	}
+
+	public void setCreated(LocalDateTime created) {
+		this.created = created;
 	}
 
 	/**

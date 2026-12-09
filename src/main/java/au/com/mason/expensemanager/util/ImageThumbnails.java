@@ -1,0 +1,116 @@
+package au.com.mason.expensemanager.util;
+
+import java.awt.Graphics2D;
+import java.awt.Image;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
+
+import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
+
+public final class ImageThumbnails {
+
+	public static final int MAX_EDGE_PX = 400;
+	public static final String THUMB_SUFFIX = "_thumb.jpg";
+	public static final String THUMB_CONTENT_TYPE = "image/jpeg";
+
+	private static final Set<String> ALLOWED_CONTENT_TYPES = Set.of("image/jpeg", "image/jpg", "image/png",
+		"image/webp");
+
+	private static final Set<String> ALLOWED_EXTENSIONS = Set.of("jpg", "jpeg", "png", "webp");
+
+	private ImageThumbnails() {
+	}
+
+	public static boolean isAllowedImage(String contentType, String fileName) {
+		if (contentType != null) {
+			String normalized = contentType.trim().toLowerCase(Locale.ROOT);
+			int semi = normalized.indexOf(';');
+			if (semi >= 0) {
+				normalized = normalized.substring(0, semi).trim();
+			}
+			if (ALLOWED_CONTENT_TYPES.contains(normalized)) {
+				return true;
+			}
+		}
+		String extension = extensionOf(fileName);
+		return extension != null && ALLOWED_EXTENSIONS.contains(extension);
+	}
+
+	public static Optional<byte[]> createJpegThumbnail(byte[] imageBytes) throws IOException {
+		BufferedImage source = readImage(imageBytes);
+		if (source == null) {
+			return Optional.empty();
+		}
+		int width = source.getWidth();
+		int height = source.getHeight();
+		if (width <= 0 || height <= 0) {
+			return Optional.empty();
+		}
+
+		double scale = Math.min(1.0, (double) MAX_EDGE_PX / Math.max(width, height));
+		int targetWidth = Math.max(1, (int) Math.round(width * scale));
+		int targetHeight = Math.max(1, (int) Math.round(height * scale));
+
+		Image scaled = source.getScaledInstance(targetWidth, targetHeight, Image.SCALE_SMOOTH);
+		BufferedImage thumb = new BufferedImage(targetWidth, targetHeight, BufferedImage.TYPE_INT_RGB);
+		Graphics2D graphics = thumb.createGraphics();
+		try {
+			graphics.drawImage(scaled, 0, 0, null);
+		} finally {
+			graphics.dispose();
+		}
+
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		if (!ImageIO.write(thumb, "jpg", out)) {
+			return Optional.empty();
+		}
+		return Optional.of(out.toByteArray());
+	}
+
+	public static String thumbnailKey(String originalObjectKey) {
+		String key = S3Keys.normalize(originalObjectKey);
+		int slash = key.lastIndexOf('/');
+		if (slash < 0) {
+			return key + THUMB_SUFFIX;
+		}
+		return key.substring(0, slash + 1) + key.substring(slash + 1) + THUMB_SUFFIX;
+	}
+
+	private static BufferedImage readImage(byte[] imageBytes) throws IOException {
+		try (ImageInputStream input = ImageIO.createImageInputStream(new ByteArrayInputStream(imageBytes))) {
+			if (input == null) {
+				return null;
+			}
+			Iterator<ImageReader> readers = ImageIO.getImageReaders(input);
+			if (!readers.hasNext()) {
+				return ImageIO.read(new ByteArrayInputStream(imageBytes));
+			}
+			ImageReader reader = readers.next();
+			try {
+				reader.setInput(input, true, true);
+				return reader.read(0);
+			} finally {
+				reader.dispose();
+			}
+		}
+	}
+
+	private static String extensionOf(String fileName) {
+		if (fileName == null) {
+			return null;
+		}
+		int dot = fileName.lastIndexOf('.');
+		if (dot < 0 || dot == fileName.length() - 1) {
+			return null;
+		}
+		return fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+	}
+}

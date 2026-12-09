@@ -237,18 +237,19 @@ public class S3Service {
 	 */
 	public void putObjectWithFolders(String folderPrefix, UUID objectId, byte[] data, String contentType) {
 		String normalizedPrefix = normalizeKey(folderPrefix);
+		String key = normalizedPrefix.isEmpty() ? objectId.toString() : normalizedPrefix + "/" + objectId;
+		putObject(key, data, contentType);
+	}
+
+	public void putObject(String objectKey, byte[] data, String contentType) {
+		String key = normalizeKey(objectKey);
 		try {
-			ensureFolderMarkers(normalizedPrefix);
-
-			String key = normalizedPrefix.isEmpty() ? objectId.toString() : normalizedPrefix + "/" + objectId;
-
+			ensureFolderMarkersForKey(key);
 			String resolvedContentType = StringUtils.isNotBlank(contentType) ? contentType : "application/octet-stream";
-
 			s3Client.putObject(PutObjectRequest.builder().bucket(bucket).key(key).contentType(resolvedContentType)
 				.contentLength((long) data.length).build(), RequestBody.fromBytes(data));
 		} catch (S3Exception e) {
-			throw s3Failure("PutObject(upload)",
-				normalizedPrefix.isEmpty() ? objectId.toString() : normalizedPrefix + "/" + objectId, e);
+			throw s3Failure("PutObject(upload)", key, e);
 		}
 	}
 

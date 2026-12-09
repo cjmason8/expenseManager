@@ -94,7 +94,7 @@ public class DocumentService {
 		document.setFileName(originalName);
 		document.setOriginalFileName(originalName);
 		document.setFolderPath(parentFolderPath);
-		if (uploadType.equals("documents")) {
+		if (uploadType.equals("documents") || uploadType.equals("photos")) {
 			setMetadata(path, document);
 		}
 		if (isMaintenanceFolder(parentFolderPath)) {
@@ -118,9 +118,63 @@ public class DocumentService {
 	private static String normalizeUploadType(String type) {
 		if (type == null || type.isBlank() || "undefined".equalsIgnoreCase(type) || "null".equalsIgnoreCase(type)) {
 			throw new IllegalArgumentException(
-				"Document upload requires a type (expenses, incomes, donations, or documents)");
+				"Document upload requires a type (expenses, incomes, donations, documents, or photos)");
 		}
 		return type.trim();
+	}
+
+	public Document createPhotoInFolder(String parentFolderPath, MultipartFile file, Map<String, Object> extraMetaData)
+		throws Exception {
+		byte[] bytes = file.getBytes();
+		String parent = S3Keys.toUiFolderPath(parentFolderPath);
+		ensureFolderPathExists(parent);
+
+		Document document = new Document();
+		String originalName = file.getOriginalFilename();
+		document.setFileName(originalName);
+		document.setOriginalFileName(originalName);
+		document.setFolderPath(parent);
+		setMetadata(parent, document);
+		if (extraMetaData != null && !extraMetaData.isEmpty()) {
+			Map<String, Object> metaData = document.getMetaData() == null
+				? new LinkedHashMap<>()
+				: new LinkedHashMap<>(document.getMetaData());
+			metaData.putAll(extraMetaData);
+			document.setMetaData(metaData);
+		}
+
+		Document saved = documentDao.create(document);
+		persistMetadata(saved);
+		s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parent), saved.getId(), bytes, file.getContentType());
+		saved.setOriginalFileName(originalName);
+		hydrateDocument(saved);
+		return saved;
+	}
+
+	public Document createPhotosDirectory(String parentFolderPath, String folderName, Map<String, Object> metaData) {
+		String parent = S3Keys.toUiFolderPath(parentFolderPath);
+		ensureFolderPathExists(parent);
+
+		Document existing = documentDao.getFolder(parent, folderName);
+		if (existing != null) {
+			hydrateDocument(existing);
+			if (metaData != null && !metaData.isEmpty()) {
+				Map<String, Object> merged = existing.getMetaData() == null
+					? new LinkedHashMap<>()
+					: new LinkedHashMap<>(existing.getMetaData());
+				merged.putAll(metaData);
+				existing.setMetaData(merged);
+				persistMetadata(existing);
+				hydrateDocument(existing);
+			}
+			return existing;
+		}
+
+		Document directory = new Document();
+		directory.setFileName(folderName);
+		directory.setFolderPath(parent);
+		directory.setMetaData(metaData);
+		return createDirectory(directory);
 	}
 
 	public Document createDocumentFromEmailForExpense(byte[] file, String fileName) throws Exception {
@@ -171,7 +225,7 @@ public class DocumentService {
 		return saved;
 	}
 
-	private void ensureFolderPathExists(String folderPath) {
+	public void ensureFolderPathExists(String folderPath) {
 		String uiPath = S3Keys.toUiFolderPath(folderPath);
 		if (uiPath == null || uiPath.isBlank()) {
 			return;

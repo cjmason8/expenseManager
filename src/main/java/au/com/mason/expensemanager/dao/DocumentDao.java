@@ -64,6 +64,23 @@ public class DocumentDao extends BaseDao<Document> {
 			.setParameter("pattern", folderPathPattern).getResultList();
 	}
 
+	public List<Document> findUnderFolderPath(String rootPath) {
+		String uiRoot = rootPath == null ? "" : rootPath;
+		return entityManager.createQuery(
+			"FROM Document d WHERE d.isArchived = false AND (d.folderPath = :root OR d.folderPath LIKE :prefix)",
+			Document.class).setParameter("root", uiRoot).setParameter("prefix", uiRoot + "/%").getResultList();
+	}
+
+	public List<Document> findRecentFilesUnderFolderPath(String rootPath, int limit) {
+		String uiRoot = rootPath == null ? "" : rootPath;
+		return entityManager
+			.createQuery(
+				"FROM Document d WHERE d.isFolder = false AND d.isArchived = false "
+					+ "AND (d.folderPath = :root OR d.folderPath LIKE :prefix) " + "ORDER BY d.created DESC NULLS LAST",
+				Document.class)
+			.setParameter("root", uiRoot).setParameter("prefix", uiRoot + "/%").setMaxResults(limit).getResultList();
+	}
+
 	public void updateDirectoryPaths(String oldPath, String newPath) {
 		if (oldPath == null || newPath == null || oldPath.equals(newPath)) {
 			return;

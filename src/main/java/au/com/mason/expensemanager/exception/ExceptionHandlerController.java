@@ -32,10 +32,16 @@ public class ExceptionHandlerController {
 		return new ResponseEntity<>(new ErrorDto(e.getMessage(), null), HttpStatus.NOT_FOUND);
 	}
 
+	@ExceptionHandler(IllegalArgumentException.class)
+	public ResponseEntity<ErrorDto> badRequestHandler(HttpServletRequest request, IllegalArgumentException e) {
+		LOGGER.debug("Bad request - {} {}", request.getServletPath(), e.getMessage());
+		return new ResponseEntity<>(new ErrorDto(e.getMessage(), null), HttpStatus.BAD_REQUEST);
+	}
+
 	@ExceptionHandler(value = {Exception.class, RuntimeException.class})
 	public ResponseEntity<ErrorDto> defaultErrorHandler(HttpServletRequest request, Exception e) {
 
-		if (!e.getMessage().contains("No static resource")) {
+		if (e.getMessage() == null || !e.getMessage().contains("No static resource")) {
 			LOGGER.error("Unhandled Exception - " + request.getServletPath(), e);
 		}
 
