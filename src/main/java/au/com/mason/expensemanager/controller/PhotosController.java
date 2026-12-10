@@ -13,6 +13,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
@@ -73,6 +74,17 @@ public class PhotosController {
 		LOGGER.info("leaving PhotosController listFolderPhotos - photos=" + media.getPhotos().size() + " videos="
 			+ media.getVideos().size());
 		return media;
+	}
+
+	@PutMapping(value = "/photos/folders/{id}", produces = "application/json", consumes = "application/json")
+	DocumentDto updateFolder(@PathVariable UUID id, @RequestBody DocumentDto folder,
+		@RequestParam(value = "applyFolderFromToPhotos", required = false, defaultValue = "false") boolean applyFolderFromToPhotos)
+		throws Exception {
+		LOGGER.info(
+			"entering PhotosController updateFolder - " + id + " applyFolderFromToPhotos=" + applyFolderFromToPhotos);
+		DocumentDto updated = photoService.updateFolder(id, folder.getMetaDataChunk(), applyFolderFromToPhotos);
+		LOGGER.info("leaving PhotosController updateFolder - " + id);
+		return updated;
 	}
 
 	@GetMapping(value = "/photos/{id}/thumbnail")

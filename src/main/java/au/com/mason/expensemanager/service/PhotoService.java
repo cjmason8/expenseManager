@@ -282,6 +282,69 @@ public class PhotoService {
 		return toDto(created);
 	}
 
+	/**
+	 * Updates folder metadata (place/name/people/dates/other). Optionally stamps
+	 * every photo/video in the folder with the folder From date (same rule as
+	 * upload).
+	 */
+	public DocumentDto updateFolder(UUID folderId, String metaDataChunk, boolean applyFolderFromToPhotos)
+		throws Exception {
+		Document folder = requirePhotosFolder(folderId);
+		Map<String, Object> metaData = parseMetaDataChunk(metaDataChunk);
+		folder.setMetaData(metaData == null ? new LinkedHashMap<>() : metaData);
+		Document saved = documentService.updateDocument(folder);
+
+		if (applyFolderFromToPhotos) {
+			Optional<LocalDate> folderFrom = PhotoDateMetadata.readDate(saved.getMetaData(),
+				PhotoDateMetadata.DATE_FROM_KEY);
+			Optional<LocalDate> folderTo = PhotoDateMetadata.readDate(saved.getMetaData(),
+				PhotoDateMetadata.DATE_TO_KEY);
+			Optional<LocalDate> applied = folderFrom.isPresent() ? folderFrom : folderTo;
+			if (applied.isPresent()) {
+				stampMediaDatesInFolder(saved, applied.get());
+			}
+		}
+
+		return toDto(saved);
+	}
+
+	private Document requirePhotosFolder(UUID folderId) throws Exception {
+		Document folder = documentService.getById(folderId);
+		if (folder == null) {
+			throw new IllegalArgumentException("Folder not found");
+		}
+		if (!folder.isFolder()) {
+			throw new IllegalArgumentException("Document is not a folder");
+		}
+		String parent = S3Keys.toUiFolderPath(folder.getFolderPath());
+		if (!isUnderPhotosRoot(parent) && !PHOTOS_ROOT.equals(parent)) {
+			throw new IllegalArgumentException("Folder must be under " + PHOTOS_ROOT);
+		}
+		return folder;
+	}
+
+	private void stampMediaDatesInFolder(Document folder, LocalDate date) {
+		String fullPath = folderFullPath(folder);
+		List<Document> candidates = documentDao.findUnderFolderPath(fullPath);
+		documentService.hydrateDocuments(candidates);
+		String iso = date.toString();
+		int stamped = 0;
+		for (Document document : candidates) {
+			if (document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			Map<String, Object> meta = document.getMetaData() == null
+				? new LinkedHashMap<>()
+				: new LinkedHashMap<>(document.getMetaData());
+			meta.put(PhotoDateMetadata.DATE_FROM_KEY, iso);
+			meta.put(PhotoDateMetadata.DATE_TO_KEY, iso);
+			document.setMetaData(meta);
+			documentService.updateDocument(document);
+			stamped++;
+		}
+		LOGGER.info("Stamped folder From date onto {} media items under {}", stamped, fullPath);
+	}
+
 	public byte[] getThumbnailBytes(UUID id) throws Exception {
 		Document document = documentService.getById(id);
 		if (document == null || document.isFolder()) {
