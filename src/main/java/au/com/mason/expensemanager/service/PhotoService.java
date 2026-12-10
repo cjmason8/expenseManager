@@ -316,6 +316,71 @@ public class PhotoService {
 		return toDto(saved);
 	}
 
+	/**
+	 * Deletes a single photo or video under the photos root, including its
+	 * generated thumbnail when present.
+	 */
+	public void deleteMedia(UUID id) throws Exception {
+		Document document = documentService.getById(id);
+		if (document == null || document.isFolder()) {
+			throw new IllegalArgumentException("Photo not found");
+		}
+		if (!isUnderPhotosRoot(document.getFolderPath())) {
+			throw new IllegalArgumentException("Document is not a photo");
+		}
+		deleteThumbnailIfPresent(document);
+		documentService.deleteDocument(document);
+		LOGGER.info("Deleted photo media {}", id);
+	}
+
+	/**
+	 * Deletes a photos folder, every document under it, S3 objects (including
+	 * thumbnails), and the folder itself.
+	 */
+	public void deleteFolder(UUID folderId) throws Exception {
+		Document folder = requirePhotosFolder(folderId);
+		String fullPath = folderFullPath(folder);
+		List<Document> children = new ArrayList<>(documentDao.findUnderFolderPath(fullPath));
+		documentService.hydrateDocuments(children);
+
+		// Files first, then nested folders deepest-first so parents are empty when
+		// removed.
+		children.sort((a, b) -> {
+			if (a.isFolder() != b.isFolder()) {
+				return a.isFolder() ? 1 : -1;
+			}
+			if (a.isFolder()) {
+				return Integer.compare(folderFullPath(b).length(), folderFullPath(a).length());
+			}
+			return 0;
+		});
+
+		s3Service.deleteAllUnderPrefix(folder.getFilePath());
+
+		for (Document child : children) {
+			if (!child.isFolder()) {
+				deleteThumbnailIfPresent(child);
+			}
+			documentService.deleteDocument(child);
+		}
+
+		documentService.deleteDocument(folder);
+		LOGGER.info("Deleted photo folder {} ({}) with {} children", folderId, fullPath, children.size());
+	}
+
+	private void deleteThumbnailIfPresent(Document document) {
+		if (document == null || document.isFolder() || !isImageDocument(document)) {
+			return;
+		}
+		String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
+		if (StringUtils.isBlank(thumbKey)) {
+			return;
+		}
+		if (s3Service.objectExists(thumbKey)) {
+			s3Service.deleteObject(thumbKey);
+		}
+	}
+
 	private Document requirePhotosFolder(UUID folderId) throws Exception {
 		Document folder = documentService.getById(folderId);
 		if (folder == null) {

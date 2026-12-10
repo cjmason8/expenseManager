@@ -92,8 +92,12 @@ public class DocumentDao extends BaseDao<Document> {
 	}
 
 	public void deleteDirectory(String folderPath) {
-		String sql = "DELETE from documents where folderPath LIKE '" + folderPath + "%'";
-		entityManager.createNativeQuery(sql).executeUpdate();
+		if (folderPath == null || folderPath.isBlank()) {
+			return;
+		}
+		String sql = "DELETE FROM documents WHERE folderPath = :path OR folderPath LIKE :prefix";
+		entityManager.createNativeQuery(sql).setParameter("path", folderPath).setParameter("prefix", folderPath + "/%")
+			.executeUpdate();
 	}
 
 	public List<Document> findDocuments(SearchParamsDto searchParamsDto) {

@@ -10,6 +10,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -85,6 +86,22 @@ public class PhotosController {
 		DocumentDto updated = photoService.updateFolder(id, folder.getMetaDataChunk(), applyFolderFromToPhotos);
 		LOGGER.info("leaving PhotosController updateFolder - " + id);
 		return updated;
+	}
+
+	@DeleteMapping(value = "/photos/folders/{id}", produces = "application/json")
+	String deleteFolder(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController deleteFolder - " + id);
+		photoService.deleteFolder(id);
+		LOGGER.info("leaving PhotosController deleteFolder - " + id);
+		return "{\"result\":\"ok\"}";
+	}
+
+	@DeleteMapping(value = "/photos/{id}", produces = "application/json")
+	String deletePhoto(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController deletePhoto - " + id);
+		photoService.deleteMedia(id);
+		LOGGER.info("leaving PhotosController deletePhoto - " + id);
+		return "{\"result\":\"ok\"}";
 	}
 
 	@GetMapping(value = "/photos/{id}/thumbnail")

@@ -338,8 +338,8 @@ public class DocumentService {
 	public void deleteDocument(Document document) {
 		if (document.isFolder()) {
 			s3Service.deleteAllUnderPrefix(document.getFilePath());
-			documentDao
-				.deleteDirectory(S3Keys.join(S3Keys.toBucketPrefix(document.getFolderPath()), document.getFileName()));
+			// folderPath in DB is UI-style (/docs/...); match children the same way
+			documentDao.deleteDirectory(S3Keys.toUiFolderPath(document.getFolderPath() + "/" + document.getFileName()));
 		} else {
 			s3Service.deleteObject(document.getFilePath());
 		}
