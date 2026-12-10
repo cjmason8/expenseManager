@@ -220,6 +220,14 @@ public class PhotoService {
 			String fileName = fileNames.get(i);
 			String contentType = contentTypes.get(i);
 
+			Document existing = documentDao.getFolder(parentFolderPath, fileName);
+			if (existing != null && !existing.isFolder()) {
+				LOGGER.info("Skipping existing photo {} under {}", fileName, parentFolderPath);
+				documentService.hydrateDocument(existing);
+				uploaded.add(toDto(existing));
+				continue;
+			}
+
 			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
 				fileMeta);
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
