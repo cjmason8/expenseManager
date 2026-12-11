@@ -5,12 +5,18 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import jakarta.annotation.PreDestroy;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -48,6 +54,11 @@ public class PhotoService {
 	private final DocumentService documentService;
 	private final DocumentMapper documentMapper;
 	private final S3Service s3Service;
+	private final ExecutorService thumbnailExecutor = Executors.newFixedThreadPool(2, runnable -> {
+		Thread thread = new Thread(runnable, "photo-thumbnail");
+		thread.setDaemon(true);
+		return thread;
+	});
 
 	public PhotoService(DocumentDao documentDao, DocumentService documentService, DocumentMapper documentMapper,
 		S3Service s3Service) {
@@ -55,6 +66,11 @@ public class PhotoService {
 		this.documentService = documentService;
 		this.documentMapper = documentMapper;
 		this.s3Service = s3Service;
+	}
+
+	@PreDestroy
+	void shutdownThumbnailExecutor() {
+		thumbnailExecutor.shutdownNow();
 	}
 
 	public PhotoSearchResultsDto search(SearchParamsDto searchParamsDto) throws Exception {
@@ -163,20 +179,34 @@ public class PhotoService {
 		boolean hasFolderPaths = relativePaths != null
 			&& relativePaths.stream().anyMatch(path -> path != null && path.contains("/"));
 
-		List<byte[]> fileBytes = new ArrayList<>(files.size());
-		List<String> contentTypes = new ArrayList<>(files.size());
-		List<String> fileNames = new ArrayList<>(files.size());
-		for (MultipartFile file : files) {
+		if (hasFolderPaths) {
+			ensureTopLevelFolders(files, relativePaths, uploadMeta);
+		}
+
+		List<DocumentDto> uploaded = new ArrayList<>();
+		for (int i = 0; i < files.size(); i++) {
+			MultipartFile file = files.get(i);
 			if (file == null || file.isEmpty()) {
-				fileBytes.add(null);
-				contentTypes.add(null);
-				fileNames.add(null);
 				continue;
 			}
 			validateMedia(file);
+
+			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
+			ensureIntermediateFolders(relativePath);
+			String parentFolderPath = resolveParentFolderPath(relativePath);
+			String originalFileName = file.getOriginalFilename();
+
+			Document existing = findExistingMedia(parentFolderPath, originalFileName);
+			if (existing != null) {
+				LOGGER.info("Skipping existing photo {} under {}", existing.getFileName(), parentFolderPath);
+				documentService.hydrateDocument(existing);
+				uploaded.add(toDto(existing));
+				continue;
+			}
+
 			byte[] bytes = file.getBytes();
 			String contentType = file.getContentType();
-			String fileName = file.getOriginalFilename();
+			String fileName = originalFileName;
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
 				ImageOrientations.NormalizedImage normalized = ImageOrientations.normalize(bytes, contentType);
 				bytes = normalized.bytes();
@@ -187,51 +217,23 @@ public class PhotoService {
 					fileName = (dot > 0 ? fileName.substring(0, dot) : fileName) + ".jpg";
 				}
 			}
-			fileBytes.add(bytes);
-			contentTypes.add(contentType);
-			fileNames.add(fileName);
-		}
 
-		if (hasFolderPaths) {
-			Map<String, Object> folderMeta = buildFolderMeta(uploadMeta, fileBytes);
-			if (folderMeta != null && !folderMeta.isEmpty()) {
-				for (String relativePath : relativePaths) {
-					String topFolder = topLevelFolder(relativePath);
-					if (topFolder != null) {
-						documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
-					}
+			// Orientation may rename PNG/WebP → .jpg; re-check under the stored name.
+			if (!Objects.equals(originalFileName, fileName)) {
+				existing = findExistingMedia(parentFolderPath, fileName);
+				if (existing != null) {
+					LOGGER.info("Skipping existing photo {} under {}", existing.getFileName(), parentFolderPath);
+					documentService.hydrateDocument(existing);
+					uploaded.add(toDto(existing));
+					continue;
 				}
 			}
-		}
-
-		List<DocumentDto> uploaded = new ArrayList<>();
-		for (int i = 0; i < files.size(); i++) {
-			MultipartFile file = files.get(i);
-			byte[] bytes = i < fileBytes.size() ? fileBytes.get(i) : null;
-			if (file == null || file.isEmpty() || bytes == null) {
-				continue;
-			}
-
-			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
-			ensureIntermediateFolders(relativePath);
-			String parentFolderPath = resolveParentFolderPath(relativePath);
 
 			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes, applyFolderFromToPhotos);
-			String fileName = fileNames.get(i);
-			String contentType = contentTypes.get(i);
-
-			Document existing = documentDao.getFolder(parentFolderPath, fileName);
-			if (existing != null && !existing.isFolder()) {
-				LOGGER.info("Skipping existing photo {} under {}", fileName, parentFolderPath);
-				documentService.hydrateDocument(existing);
-				uploaded.add(toDto(existing));
-				continue;
-			}
-
 			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
 				fileMeta);
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
-				storeThumbnail(saved, bytes);
+				queueThumbnail(saved, bytes);
 			}
 			uploaded.add(toDto(saved));
 		}
@@ -240,6 +242,44 @@ public class PhotoService {
 			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
 		return uploaded;
+	}
+
+	/**
+	 * Create album folders once. Skip EXIF scanning when the folder already exists
+	 * so re-upload batches stay under proxy idle timeouts.
+	 */
+	private void ensureTopLevelFolders(List<MultipartFile> files, List<String> relativePaths,
+		Map<String, Object> uploadMeta) throws Exception {
+		Set<String> topFolders = new LinkedHashSet<>();
+		for (String relativePath : relativePaths) {
+			String topFolder = topLevelFolder(relativePath);
+			if (topFolder != null) {
+				topFolders.add(topFolder);
+			}
+		}
+		for (String topFolder : topFolders) {
+			Document existingFolder = documentDao.getFolder(PHOTOS_ROOT, topFolder);
+			if (existingFolder != null) {
+				continue;
+			}
+			Map<String, Object> folderMeta = buildFolderMeta(uploadMeta, files);
+			if (folderMeta != null && !folderMeta.isEmpty()) {
+				documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
+			} else {
+				documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, null);
+			}
+		}
+	}
+
+	private Document findExistingMedia(String parentFolderPath, String fileName) {
+		if (StringUtils.isBlank(fileName)) {
+			return null;
+		}
+		Document existing = documentDao.getFolder(parentFolderPath, fileName);
+		if (existing != null && !existing.isFolder()) {
+			return existing;
+		}
+		return null;
 	}
 
 	public PhotoSearchResultsDto listMediaInFolder(String folderPath) {
@@ -437,7 +477,15 @@ public class PhotoService {
 		}
 		byte[] original = s3Service.getObjectAsBytes(originalKey);
 		Optional<byte[]> generated = ImageThumbnails.createJpegThumbnail(original);
-		return generated.orElse(original);
+		if (generated.isPresent()) {
+			try {
+				s3Service.putObject(thumbKey, generated.get(), ImageThumbnails.THUMB_CONTENT_TYPE);
+			} catch (Exception e) {
+				LOGGER.warn("Failed to cache thumbnail for photo " + id, e);
+			}
+			return generated.get();
+		}
+		return original;
 	}
 
 	public String getThumbnailContentType(UUID id) throws Exception {
@@ -452,17 +500,26 @@ public class PhotoService {
 		return ImageThumbnails.THUMB_CONTENT_TYPE;
 	}
 
-	private void storeThumbnail(Document saved, byte[] imageBytes) {
+	private void queueThumbnail(Document saved, byte[] imageBytes) {
+		if (saved == null || saved.getId() == null || imageBytes == null || imageBytes.length == 0) {
+			return;
+		}
+		String filePath = saved.getFilePath();
+		UUID id = saved.getId();
+		thumbnailExecutor.execute(() -> storeThumbnail(id, filePath, imageBytes));
+	}
+
+	private void storeThumbnail(UUID id, String filePath, byte[] imageBytes) {
 		try {
 			Optional<byte[]> thumb = ImageThumbnails.createJpegThumbnail(imageBytes);
 			if (thumb.isEmpty()) {
-				LOGGER.info("No thumbnail generated for photo {}", saved.getId());
+				LOGGER.info("No thumbnail generated for photo {}", id);
 				return;
 			}
-			String thumbKey = ImageThumbnails.thumbnailKey(saved.getFilePath());
+			String thumbKey = ImageThumbnails.thumbnailKey(filePath);
 			s3Service.putObject(thumbKey, thumb.get(), ImageThumbnails.THUMB_CONTENT_TYPE);
 		} catch (Exception e) {
-			LOGGER.warn("Failed to create thumbnail for photo " + saved.getId(), e);
+			LOGGER.warn("Failed to create thumbnail for photo " + id, e);
 		}
 	}
 
@@ -521,23 +578,25 @@ public class PhotoService {
 
 	/**
 	 * Folder metadata from the upload form, with From/To filled from EXIF capture
-	 * dates when the form omitted them.
+	 * dates when the form omitted them. Reads raw upload bytes only — no
+	 * orientation normalize — so first-batch folder creation stays cheap.
 	 */
-	private Map<String, Object> buildFolderMeta(Map<String, Object> uploadMeta, List<byte[]> fileBytes) {
+	private Map<String, Object> buildFolderMeta(Map<String, Object> uploadMeta, List<MultipartFile> files)
+		throws Exception {
 		Map<String, Object> folderMeta = new LinkedHashMap<>();
 		if (uploadMeta != null) {
 			folderMeta.putAll(uploadMeta);
 		}
 		boolean formHasDates = folderMeta.containsKey(PhotoDateMetadata.DATE_FROM_KEY)
 			|| folderMeta.containsKey(PhotoDateMetadata.DATE_TO_KEY);
-		if (!formHasDates) {
+		if (!formHasDates && files != null) {
 			LocalDate earliest = null;
 			LocalDate latest = null;
-			for (byte[] bytes : fileBytes) {
-				if (bytes == null) {
+			for (MultipartFile file : files) {
+				if (file == null || file.isEmpty()) {
 					continue;
 				}
-				Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(bytes);
+				Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(file.getBytes());
 				if (capture.isEmpty()) {
 					continue;
 				}
