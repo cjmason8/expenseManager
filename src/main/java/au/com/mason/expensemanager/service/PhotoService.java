@@ -25,9 +25,17 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import au.com.mason.expensemanager.dao.DocumentDao;
+import au.com.mason.expensemanager.dao.PhotoUploadJobDao;
+import au.com.mason.expensemanager.dao.PhotoUploadJobFileDao;
 import au.com.mason.expensemanager.domain.Document;
+import au.com.mason.expensemanager.domain.PhotoUploadJob;
+import au.com.mason.expensemanager.domain.PhotoUploadJobFile;
+import au.com.mason.expensemanager.domain.PhotoUploadJobFileStatus;
+import au.com.mason.expensemanager.domain.PhotoUploadJobStatus;
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
+import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
+import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
 import au.com.mason.expensemanager.dto.SearchParamsDto;
 import au.com.mason.expensemanager.mapper.DocumentMapper;
 import au.com.mason.expensemanager.util.ImageCaptureDates;
@@ -54,6 +62,8 @@ public class PhotoService {
 	private final DocumentService documentService;
 	private final DocumentMapper documentMapper;
 	private final S3Service s3Service;
+	private final PhotoUploadJobDao photoUploadJobDao;
+	private final PhotoUploadJobFileDao photoUploadJobFileDao;
 	private final ExecutorService thumbnailExecutor = Executors.newFixedThreadPool(2, runnable -> {
 		Thread thread = new Thread(runnable, "photo-thumbnail");
 		thread.setDaemon(true);
@@ -61,11 +71,13 @@ public class PhotoService {
 	});
 
 	public PhotoService(DocumentDao documentDao, DocumentService documentService, DocumentMapper documentMapper,
-		S3Service s3Service) {
+		S3Service s3Service, PhotoUploadJobDao photoUploadJobDao, PhotoUploadJobFileDao photoUploadJobFileDao) {
 		this.documentDao = documentDao;
 		this.documentService = documentService;
 		this.documentMapper = documentMapper;
 		this.s3Service = s3Service;
+		this.photoUploadJobDao = photoUploadJobDao;
+		this.photoUploadJobFileDao = photoUploadJobFileDao;
 	}
 
 	@PreDestroy
@@ -242,6 +254,303 @@ public class PhotoService {
 			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
 		return uploaded;
+	}
+
+	/**
+	 * Creates a durable upload job from a file manifest. Already-present photos are
+	 * marked UPLOADED so resume/skip is accurate without the browser staying
+	 * online.
+	 */
+	public PhotoUploadJobDto createUploadJob(PhotoUploadJobCreateDto request) throws Exception {
+		if (request == null || request.getRelativePaths() == null || request.getRelativePaths().isEmpty()) {
+			throw new IllegalArgumentException("At least one relative path is required");
+		}
+		ensurePhotosRoot();
+
+		List<String> paths = request.getRelativePaths().stream().filter(StringUtils::isNotBlank)
+			.map(path -> path.replace('\\', '/').replaceAll("^/+", "")).filter(StringUtils::isNotBlank).distinct()
+			.toList();
+		if (paths.isEmpty()) {
+			throw new IllegalArgumentException("At least one relative path is required");
+		}
+
+		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
+		String folderName = deriveJobFolderName(paths);
+		ensureJobFolders(paths, uploadMeta);
+
+		PhotoUploadJob job = new PhotoUploadJob();
+		job.setFolderName(folderName);
+		job.setStatus(PhotoUploadJobStatus.IN_PROGRESS);
+		job.setMetaDataChunk(request.getMetaDataChunk());
+		job.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
+		job.setTotalCount(paths.size());
+		job.setUploadedCount(0);
+		job.setFailedCount(0);
+		photoUploadJobDao.create(job);
+
+		int uploaded = 0;
+		for (String relativePath : paths) {
+			PhotoUploadJobFile jobFile = new PhotoUploadJobFile();
+			jobFile.setJobId(job.getId());
+			jobFile.setRelativePath(relativePath);
+			jobFile.setFileName(fileNameFromRelativePath(relativePath));
+			Document existing = findExistingForRelativePath(relativePath);
+			if (existing != null) {
+				jobFile.setStatus(PhotoUploadJobFileStatus.UPLOADED);
+				uploaded++;
+			} else {
+				jobFile.setStatus(PhotoUploadJobFileStatus.PENDING);
+			}
+			photoUploadJobFileDao.create(jobFile);
+		}
+
+		job.setUploadedCount(uploaded);
+		refreshJobCompletion(job);
+		photoUploadJobDao.update(job);
+		LOGGER.info("Created photo upload job {} folder={} total={} alreadyUploaded={}", job.getId(), folderName,
+			paths.size(), uploaded);
+		return toJobDto(job, true);
+	}
+
+	/**
+	 * Accepts a batch of files for an existing job. Each file is committed
+	 * independently so a client disconnect does not roll back earlier saves.
+	 * Thumbnails are queued asynchronously after the original is durable.
+	 */
+	public PhotoUploadJobDto uploadJobFiles(UUID jobId, List<MultipartFile> files, List<String> relativePaths)
+		throws Exception {
+		PhotoUploadJob job = requireInProgressJob(jobId);
+		if (files == null || files.isEmpty()) {
+			throw new IllegalArgumentException("At least one photo or video file is required");
+		}
+
+		Map<String, Object> uploadMeta = parseMetaDataChunk(job.getMetaDataChunk());
+		boolean hasFolderPaths = relativePaths != null
+			&& relativePaths.stream().anyMatch(path -> path != null && path.contains("/"));
+		boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
+
+		for (int i = 0; i < files.size(); i++) {
+			MultipartFile file = files.get(i);
+			if (file == null || file.isEmpty()) {
+				continue;
+			}
+			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
+			if (StringUtils.isBlank(relativePath)) {
+				relativePath = file.getOriginalFilename();
+			}
+			relativePath = relativePath.replace('\\', '/').replaceAll("^/+", "");
+
+			PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+			if (jobFile == null) {
+				LOGGER.warn("Ignoring file not in job manifest: {} job={}", relativePath, jobId);
+				continue;
+			}
+			if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+				continue;
+			}
+
+			try {
+				validateMedia(file);
+				ensureIntermediateFolders(relativePath);
+				String parentFolderPath = resolveParentFolderPath(relativePath);
+				String originalFileName = file.getOriginalFilename();
+				if (StringUtils.isBlank(originalFileName)) {
+					originalFileName = jobFile.getFileName();
+				}
+
+				Document existing = findExistingMedia(parentFolderPath, originalFileName);
+				byte[] bytes = null;
+				String contentType = file.getContentType();
+				String fileName = originalFileName;
+
+				if (existing == null) {
+					bytes = file.getBytes();
+					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+						ImageOrientations.NormalizedImage normalized = ImageOrientations.normalize(bytes, contentType);
+						bytes = normalized.bytes();
+						contentType = normalized.contentType();
+						if (normalized.changed() && fileName != null
+							&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpg")
+							&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpeg")) {
+							int dot = fileName.lastIndexOf('.');
+							fileName = (dot > 0 ? fileName.substring(0, dot) : fileName) + ".jpg";
+						}
+					}
+					if (!Objects.equals(originalFileName, fileName)) {
+						existing = findExistingMedia(parentFolderPath, fileName);
+					}
+				}
+
+				if (existing == null) {
+					Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes,
+						applyFolderFromToPhotos);
+					Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
+						fileMeta);
+					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+						queueThumbnail(saved, bytes);
+					}
+				}
+
+				markJobFileUploaded(job, jobFile);
+			} catch (Exception e) {
+				LOGGER.warn("Failed to upload job file {} for job {}", relativePath, jobId, e);
+				markJobFileFailed(job, jobFile, e.getMessage());
+			}
+		}
+
+		refreshJobCompletion(job);
+		photoUploadJobDao.update(job);
+		return toJobDto(job, true);
+	}
+
+	public PhotoUploadJobDto getUploadJob(UUID jobId) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			throw new IllegalArgumentException("Upload job not found");
+		}
+		return toJobDto(job, true);
+	}
+
+	public PhotoUploadJobDto getActiveUploadJob() {
+		PhotoUploadJob job = photoUploadJobDao.findLatestActive();
+		return job == null ? null : toJobDto(job, true);
+	}
+
+	public PhotoUploadJobDto cancelUploadJob(UUID jobId) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			throw new IllegalArgumentException("Upload job not found");
+		}
+		if (job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+			return toJobDto(job, true);
+		}
+		List<PhotoUploadJobFile> pending = photoUploadJobFileDao.findByJobIdAndStatus(jobId,
+			PhotoUploadJobFileStatus.PENDING);
+		for (PhotoUploadJobFile jobFile : pending) {
+			jobFile.setStatus(PhotoUploadJobFileStatus.CANCELLED);
+			photoUploadJobFileDao.update(jobFile);
+		}
+		job.setFailedCount(job.getFailedCount() + pending.size());
+		job.setStatus(PhotoUploadJobStatus.CANCELLED);
+		photoUploadJobDao.update(job);
+		return toJobDto(job, true);
+	}
+
+	private PhotoUploadJob requireInProgressJob(UUID jobId) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			throw new IllegalArgumentException("Upload job not found");
+		}
+		if (job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+			throw new IllegalArgumentException("Upload job is not in progress (" + job.getStatus() + ")");
+		}
+		return job;
+	}
+
+	private void markJobFileUploaded(PhotoUploadJob job, PhotoUploadJobFile jobFile) {
+		if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+			return;
+		}
+		boolean wasFailed = jobFile.getStatus() == PhotoUploadJobFileStatus.FAILED;
+		jobFile.setStatus(PhotoUploadJobFileStatus.UPLOADED);
+		jobFile.setErrorMessage(null);
+		photoUploadJobFileDao.update(jobFile);
+		job.setUploadedCount(job.getUploadedCount() + 1);
+		if (wasFailed) {
+			job.setFailedCount(Math.max(0, job.getFailedCount() - 1));
+		}
+	}
+
+	private void markJobFileFailed(PhotoUploadJob job, PhotoUploadJobFile jobFile, String message) {
+		if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+			return;
+		}
+		boolean wasPending = jobFile.getStatus() == PhotoUploadJobFileStatus.PENDING;
+		jobFile.setStatus(PhotoUploadJobFileStatus.FAILED);
+		jobFile.setErrorMessage(StringUtils.abbreviate(message, 1000));
+		photoUploadJobFileDao.update(jobFile);
+		if (wasPending) {
+			job.setFailedCount(job.getFailedCount() + 1);
+		}
+	}
+
+	private void refreshJobCompletion(PhotoUploadJob job) {
+		if (job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+			return;
+		}
+		if (job.getUploadedCount() + job.getFailedCount() >= job.getTotalCount()) {
+			job.setStatus(job.getFailedCount() > 0 && job.getUploadedCount() == 0
+				? PhotoUploadJobStatus.FAILED
+				: PhotoUploadJobStatus.COMPLETED);
+		}
+	}
+
+	private PhotoUploadJobDto toJobDto(PhotoUploadJob job, boolean includePendingPaths) {
+		PhotoUploadJobDto dto = new PhotoUploadJobDto();
+		dto.setId(job.getId());
+		dto.setFolderName(job.getFolderName());
+		dto.setStatus(job.getStatus().name());
+		dto.setMetaDataChunk(job.getMetaDataChunk());
+		dto.setApplyFolderFromToPhotos(job.isApplyFolderFromToPhotos());
+		dto.setTotalCount(job.getTotalCount());
+		dto.setUploadedCount(job.getUploadedCount());
+		dto.setFailedCount(job.getFailedCount());
+		dto.setPendingCount(job.getPendingCount());
+		dto.setPercentComplete(job.getTotalCount() <= 0
+			? 100
+			: Math.min(100, (int) Math.round(100.0 * job.getUploadedCount() / job.getTotalCount())));
+		dto.setCreated(job.getCreated());
+		dto.setUpdated(job.getUpdated());
+		if (includePendingPaths && job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
+			List<String> pending = photoUploadJobFileDao
+				.findByJobIdAndStatus(job.getId(), PhotoUploadJobFileStatus.PENDING).stream()
+				.map(PhotoUploadJobFile::getRelativePath).toList();
+			dto.setPendingRelativePaths(new ArrayList<>(pending));
+		}
+		return dto;
+	}
+
+	private void ensureJobFolders(List<String> relativePaths, Map<String, Object> uploadMeta) {
+		Set<String> topFolders = new LinkedHashSet<>();
+		for (String relativePath : relativePaths) {
+			String topFolder = topLevelFolder(relativePath);
+			if (topFolder != null) {
+				topFolders.add(topFolder);
+			}
+		}
+		for (String topFolder : topFolders) {
+			Document existingFolder = documentDao.getFolder(PHOTOS_ROOT, topFolder);
+			if (existingFolder != null) {
+				continue;
+			}
+			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder,
+				uploadMeta == null || uploadMeta.isEmpty() ? null : uploadMeta);
+		}
+	}
+
+	private static String deriveJobFolderName(List<String> relativePaths) {
+		for (String relativePath : relativePaths) {
+			String top = topLevelFolder(relativePath);
+			if (top != null) {
+				return top;
+			}
+		}
+		return "photos";
+	}
+
+	private static String fileNameFromRelativePath(String relativePath) {
+		if (StringUtils.isBlank(relativePath)) {
+			return "file";
+		}
+		String normalized = relativePath.replace('\\', '/');
+		int slash = normalized.lastIndexOf('/');
+		return slash >= 0 ? normalized.substring(slash + 1) : normalized;
+	}
+
+	private Document findExistingForRelativePath(String relativePath) {
+		String parentFolderPath = resolveParentFolderPath(relativePath);
+		String fileName = fileNameFromRelativePath(relativePath);
+		return findExistingMedia(parentFolderPath, fileName);
 	}
 
 	/**

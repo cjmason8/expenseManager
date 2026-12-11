@@ -23,6 +23,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
+import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
+import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
 import au.com.mason.expensemanager.dto.SearchParamsDto;
 import au.com.mason.expensemanager.service.PhotoService;
 
@@ -58,6 +60,54 @@ public class PhotosController {
 			metaDataChunk, applyFolderFromToPhotos);
 		LOGGER.info("leaving PhotosController upload - uploaded=" + uploaded.size());
 		return uploaded;
+	}
+
+	@PostMapping(value = "/photos/jobs", produces = "application/json", consumes = "application/json")
+	PhotoUploadJobDto createUploadJob(@RequestBody PhotoUploadJobCreateDto request) throws Exception {
+		LOGGER.info("entering PhotosController createUploadJob - paths="
+			+ (request == null || request.getRelativePaths() == null ? 0 : request.getRelativePaths().size()));
+		PhotoUploadJobDto job = photoService.createUploadJob(request);
+		LOGGER.info("leaving PhotosController createUploadJob - " + job.getId());
+		return job;
+	}
+
+	@PostMapping(value = "/photos/jobs/{id}/files", consumes = {"multipart/form-data"}, produces = "application/json")
+	PhotoUploadJobDto uploadJobFiles(@PathVariable UUID id, @RequestPart("files") List<MultipartFile> files,
+		@RequestParam(value = "relativePaths", required = false) List<String> relativePaths) throws Exception {
+		LOGGER.info(
+			"entering PhotosController uploadJobFiles - job=" + id + " files=" + (files == null ? 0 : files.size()));
+		PhotoUploadJobDto job = photoService.uploadJobFiles(id, files == null ? new ArrayList<>() : files,
+			relativePaths);
+		LOGGER.info("leaving PhotosController uploadJobFiles - job=" + id + " uploaded=" + job.getUploadedCount()
+			+ " pending=" + job.getPendingCount());
+		return job;
+	}
+
+	@GetMapping(value = "/photos/jobs/active", produces = "application/json")
+	ResponseEntity<PhotoUploadJobDto> getActiveUploadJob() {
+		LOGGER.info("entering PhotosController getActiveUploadJob");
+		PhotoUploadJobDto job = photoService.getActiveUploadJob();
+		LOGGER.info("leaving PhotosController getActiveUploadJob - " + (job == null ? "none" : job.getId()));
+		if (job == null) {
+			return ResponseEntity.noContent().build();
+		}
+		return ResponseEntity.ok(job);
+	}
+
+	@GetMapping(value = "/photos/jobs/{id}", produces = "application/json")
+	PhotoUploadJobDto getUploadJob(@PathVariable UUID id) {
+		LOGGER.info("entering PhotosController getUploadJob - " + id);
+		PhotoUploadJobDto job = photoService.getUploadJob(id);
+		LOGGER.info("leaving PhotosController getUploadJob - " + id);
+		return job;
+	}
+
+	@PostMapping(value = "/photos/jobs/{id}/cancel", produces = "application/json")
+	PhotoUploadJobDto cancelUploadJob(@PathVariable UUID id) {
+		LOGGER.info("entering PhotosController cancelUploadJob - " + id);
+		PhotoUploadJobDto job = photoService.cancelUploadJob(id);
+		LOGGER.info("leaving PhotosController cancelUploadJob - " + id);
+		return job;
 	}
 
 	@PostMapping(value = "/photos/directories", produces = "application/json", consumes = "application/json")
