@@ -46,6 +46,8 @@ import au.com.mason.expensemanager.util.S3Keys;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 
 @Service
 public class PhotoService {
@@ -765,6 +767,32 @@ public class PhotoService {
 		LOGGER.info("Stamped folder From date onto {} media items under {}", stamped, fullPath);
 	}
 
+	/**
+	 * Opens the original photo/video bytes as an S3 stream for progressive download
+	 * (avoids buffering the full object in the app JVM).
+	 */
+	public ResponseInputStream<GetObjectResponse> openMediaStream(Document document) {
+		return s3Service.getObjectStream(document.getFilePath());
+	}
+
+	public Document requirePhotosMedia(UUID id) throws Exception {
+		Document document = documentService.getById(id);
+		if (document == null || document.isFolder()) {
+			throw new IllegalArgumentException("Photo not found");
+		}
+		if (!isUnderPhotosRoot(document.getFolderPath())) {
+			throw new IllegalArgumentException("Document is not a photo");
+		}
+		if (!isMediaDocument(document)) {
+			throw new IllegalArgumentException("Document is not a photo or video");
+		}
+		return document;
+	}
+
+	public String getMediaContentType(Document document) {
+		return contentTypeForFileName(document.getFileName());
+	}
+
 	public byte[] getThumbnailBytes(UUID id) throws Exception {
 		Document document = documentService.getById(id);
 		if (document == null || document.isFolder()) {
@@ -879,7 +907,7 @@ public class PhotoService {
 	private void validateMedia(MultipartFile file) {
 		if (!ImageThumbnails.isAllowedMedia(file.getContentType(), file.getOriginalFilename())) {
 			throw new IllegalArgumentException(
-				"Only JPEG, PNG, WebP photos and MP4 videos are supported: " + file.getOriginalFilename());
+				"Only JPEG, PNG, WebP photos and MP4/MOV videos are supported: " + file.getOriginalFilename());
 		}
 	}
 
@@ -1116,6 +1144,9 @@ public class PhotoService {
 		String lower = fileName.toLowerCase(Locale.ROOT);
 		if (lower.endsWith(".mp4")) {
 			return "video/mp4";
+		}
+		if (lower.endsWith(".mov")) {
+			return "video/quicktime";
 		}
 		if (lower.endsWith(".png")) {
 			return "image/png";

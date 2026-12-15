@@ -38,10 +38,13 @@ class ImageOrientationsTest {
 	}
 
 	@Test
-	void isAllowedVideo_acceptsMp4() {
+	void isAllowedVideo_acceptsMp4AndMov() {
 		assertTrue(ImageThumbnails.isAllowedVideo("video/mp4", "clip.mp4"));
 		assertTrue(ImageThumbnails.isAllowedVideo(null, "clip.MP4"));
+		assertTrue(ImageThumbnails.isAllowedVideo("video/quicktime", "clip.mov"));
+		assertTrue(ImageThumbnails.isAllowedVideo(null, "clip.MOV"));
 		assertFalse(ImageThumbnails.isAllowedVideo("video/webm", "clip.webm"));
 		assertTrue(ImageThumbnails.isAllowedMedia("video/mp4", "clip.mp4"));
+		assertTrue(ImageThumbnails.isAllowedMedia("video/quicktime", "clip.mov"));
 	}
 }

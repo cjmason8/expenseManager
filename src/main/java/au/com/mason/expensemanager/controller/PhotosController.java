@@ -1,5 +1,6 @@
 package au.com.mason.expensemanager.controller;
 
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -20,13 +21,18 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import au.com.mason.expensemanager.domain.Document;
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
 import au.com.mason.expensemanager.dto.SearchParamsDto;
 import au.com.mason.expensemanager.service.PhotoService;
+
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 
 @RestController
 public class PhotosController {
@@ -163,5 +169,43 @@ public class PhotosController {
 		headers.setCacheControl("private, max-age=86400");
 		LOGGER.info("leaving PhotosController thumbnail - " + id);
 		return new ResponseEntity<>(body, headers, HttpStatus.OK);
+	}
+
+	/**
+	 * Streams original photo/video bytes from S3 so the browser can start receiving
+	 * data without the server buffering the whole file first.
+	 */
+	@GetMapping(value = "/photos/{id}/content")
+	ResponseEntity<StreamingResponseBody> content(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController content - " + id);
+		Document document = photoService.requirePhotosMedia(id);
+		ResponseInputStream<GetObjectResponse> stream = photoService.openMediaStream(document);
+		long contentLength = stream.response().contentLength();
+		String contentType = photoService.getMediaContentType(document);
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.parseMediaType(contentType));
+		headers.setCacheControl("private, max-age=3600");
+		headers.set(HttpHeaders.CONTENT_DISPOSITION,
+			"inline; filename=\"" + sanitizeFileName(document.getFileName()) + "\"");
+		if (contentLength >= 0) {
+			headers.setContentLength(contentLength);
+		}
+
+		StreamingResponseBody body = outputStream -> {
+			try (InputStream in = stream) {
+				in.transferTo(outputStream);
+				outputStream.flush();
+			}
+		};
+		LOGGER.info("leaving PhotosController content - " + id);
+		return new ResponseEntity<>(body, headers, HttpStatus.OK);
+	}
+
+	private static String sanitizeFileName(String fileName) {
+		if (fileName == null || fileName.isBlank()) {
+			return "photo";
+		}
+		return fileName.replace("\"", "");
 	}
 }

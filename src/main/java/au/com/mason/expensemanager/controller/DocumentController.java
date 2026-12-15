@@ -263,6 +263,8 @@ public class DocumentController extends BaseController<Document, DocumentDto> {
 			mediaType = "image/webp";
 		} else if (path.endsWith("mp4")) {
 			mediaType = "video/mp4";
+		} else if (path.endsWith("mov")) {
+			mediaType = "video/quicktime";
 		} else if (path.endsWith("xls") || path.endsWith("xlsx")) {
 			mediaType = "application/vnd.ms-excel";
 		}

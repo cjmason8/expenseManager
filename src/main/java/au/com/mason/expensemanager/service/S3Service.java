@@ -14,6 +14,7 @@ import org.apache.logging.log4j.Logger;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.core.sync.ResponseTransformer;
 import software.amazon.awssdk.regions.Region;
@@ -23,6 +24,7 @@ import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
@@ -65,6 +67,16 @@ public class S3Service {
 			return s3Client
 				.getObject(GetObjectRequest.builder().bucket(bucket).key(k).build(), ResponseTransformer.toBytes())
 				.asByteArray();
+		} catch (S3Exception e) {
+			throw s3Failure("GetObject", k, e);
+		}
+	}
+
+	/** Streams an object from S3 without buffering the whole body in memory. */
+	public ResponseInputStream<GetObjectResponse> getObjectStream(String key) {
+		String k = normalizeKey(key);
+		try {
+			return s3Client.getObject(GetObjectRequest.builder().bucket(bucket).key(k).build());
 		} catch (S3Exception e) {
 			throw s3Failure("GetObject", k, e);
 		}

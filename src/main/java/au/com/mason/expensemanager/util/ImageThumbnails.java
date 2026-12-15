@@ -26,9 +26,9 @@ public final class ImageThumbnails {
 
 	private static final Set<String> ALLOWED_IMAGE_EXTENSIONS = Set.of("jpg", "jpeg", "png", "webp");
 
-	private static final Set<String> ALLOWED_VIDEO_CONTENT_TYPES = Set.of("video/mp4");
+	private static final Set<String> ALLOWED_VIDEO_CONTENT_TYPES = Set.of("video/mp4", "video/quicktime");
 
-	private static final Set<String> ALLOWED_VIDEO_EXTENSIONS = Set.of("mp4");
+	private static final Set<String> ALLOWED_VIDEO_EXTENSIONS = Set.of("mp4", "mov");
 
 	private ImageThumbnails() {
 	}
