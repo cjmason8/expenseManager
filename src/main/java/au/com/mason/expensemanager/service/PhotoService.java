@@ -51,8 +51,15 @@ import com.google.gson.GsonBuilder;
 public class PhotoService {
 
 	public static final String PHOTOS_ROOT = "/docs/expenseManager/photos";
-	public static final int RECENT_UPLOAD_LIMIT = 10;
-	private static final int RECENT_UPLOAD_SCAN_LIMIT = 200;
+	/** Default (empty-query) results: newest folders/loose media, capped. */
+	public static final int DEFAULT_RESULTS_LIMIT = 20;
+	private static final int DEFAULT_RESULTS_SCAN_LIMIT = 400;
+
+	/** Metadata keys included in Keywords search (with fileName). */
+	private static final String META_PLACE_KEY = "place";
+	private static final String META_NAME_KEY = "name";
+	private static final String META_PERSON_KEY = "person";
+	private static final List<String> KEYWORD_META_KEYS = List.of(META_PLACE_KEY, META_NAME_KEY, META_PERSON_KEY);
 
 	private static final Logger LOGGER = LogManager.getLogger(PhotoService.class);
 
@@ -94,7 +101,7 @@ public class PhotoService {
 			&& StringUtils.isBlank(searchParamsDto.getMetaDataChunk()) && !hasDateFilter;
 
 		if (emptyQuery) {
-			return recentUploads();
+			return defaultResultsByDate();
 		}
 
 		List<Document> candidates = documentDao.findUnderFolderPath(PHOTOS_ROOT);
@@ -119,12 +126,13 @@ public class PhotoService {
 	}
 
 	/**
-	 * Recent uploads collapse album contents to the top-level folder under the
-	 * photos root. Loose photos/videos uploaded directly under the root still
-	 * appear as media.
+	 * Default results: newest activity first. Album contents collapse to the
+	 * top-level folder under the photos root; loose root media still appear as
+	 * photos/videos. Capped at {@link #DEFAULT_RESULTS_LIMIT} items.
 	 */
-	private PhotoSearchResultsDto recentUploads() {
-		List<Document> recentFiles = documentDao.findRecentFilesUnderFolderPath(PHOTOS_ROOT, RECENT_UPLOAD_SCAN_LIMIT);
+	private PhotoSearchResultsDto defaultResultsByDate() {
+		List<Document> recentFiles = documentDao.findRecentFilesUnderFolderPath(PHOTOS_ROOT,
+			DEFAULT_RESULTS_SCAN_LIMIT);
 		List<Document> orderedFolders = new ArrayList<>();
 		List<Document> orderedLoosePhotos = new ArrayList<>();
 		List<Document> orderedLooseVideos = new ArrayList<>();
@@ -132,8 +140,8 @@ public class PhotoService {
 		int itemCount = 0;
 
 		for (Document file : recentFiles) {
-			if (!isMediaDocument(file) || itemCount >= RECENT_UPLOAD_LIMIT) {
-				if (itemCount >= RECENT_UPLOAD_LIMIT) {
+			if (!isMediaDocument(file) || itemCount >= DEFAULT_RESULTS_LIMIT) {
+				if (itemCount >= DEFAULT_RESULTS_LIMIT) {
 					break;
 				}
 				continue;
@@ -973,7 +981,7 @@ public class PhotoService {
 		boolean hasDateFilter = searchFrom != null || searchTo != null;
 		List<Document> matched = new ArrayList<>();
 		for (Document document : candidates) {
-			if (!StringUtils.isBlank(keywords) && !nameMatches(document.getFileName(), keywords)) {
+			if (!StringUtils.isBlank(keywords) && !keywordsMatch(document, keywords)) {
 				continue;
 			}
 			if (metaCriteria != null && !metaCriteria.isEmpty()
@@ -988,8 +996,40 @@ public class PhotoService {
 		return matched;
 	}
 
-	private boolean nameMatches(String fileName, String keywords) {
-		return fileName != null && fileName.toLowerCase(Locale.ROOT).contains(keywords.toLowerCase(Locale.ROOT));
+	/**
+	 * Keywords match fileName, display name ({@code name}), places, or people —
+	 * case-insensitive substring on any of those.
+	 */
+	private boolean keywordsMatch(Document document, String keywords) {
+		String needle = keywords.toLowerCase(Locale.ROOT);
+		if (document.getFileName() != null && document.getFileName().toLowerCase(Locale.ROOT).contains(needle)) {
+			return true;
+		}
+		Map<String, Object> metaData = document.getMetaData();
+		if (metaData == null || metaData.isEmpty()) {
+			return false;
+		}
+		for (String key : KEYWORD_META_KEYS) {
+			if (metaValueContains(metaData.get(key), needle)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean metaValueContains(Object value, String needle) {
+		if (value == null) {
+			return false;
+		}
+		if (value instanceof Collection<?> list) {
+			for (Object item : list) {
+				if (item != null && String.valueOf(item).toLowerCase(Locale.ROOT).contains(needle)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		return String.valueOf(value).toLowerCase(Locale.ROOT).contains(needle);
 	}
 
 	@SuppressWarnings("unchecked")
