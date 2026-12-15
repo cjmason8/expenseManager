@@ -18,8 +18,15 @@ import javax.imageio.stream.ImageInputStream;
 public final class ImageThumbnails {
 
 	public static final int MAX_EDGE_PX = 400;
+	/**
+	 * Screen-sized derivative for photo viewing (much smaller than camera
+	 * originals).
+	 */
+	public static final int PREVIEW_MAX_EDGE_PX = 1920;
 	public static final String THUMB_SUFFIX = "_thumb.jpg";
+	public static final String PREVIEW_SUFFIX = "_preview.jpg";
 	public static final String THUMB_CONTENT_TYPE = "image/jpeg";
+	public static final String PREVIEW_CONTENT_TYPE = "image/jpeg";
 
 	private static final Set<String> ALLOWED_IMAGE_CONTENT_TYPES = Set.of("image/jpeg", "image/jpg", "image/png",
 		"image/webp");
@@ -62,6 +69,14 @@ public final class ImageThumbnails {
 	}
 
 	public static Optional<byte[]> createJpegThumbnail(byte[] imageBytes) throws IOException {
+		return createJpegDerivative(imageBytes, MAX_EDGE_PX);
+	}
+
+	public static Optional<byte[]> createJpegPreview(byte[] imageBytes) throws IOException {
+		return createJpegDerivative(imageBytes, PREVIEW_MAX_EDGE_PX);
+	}
+
+	public static Optional<byte[]> createJpegDerivative(byte[] imageBytes, int maxEdgePx) throws IOException {
 		BufferedImage decoded = readImage(imageBytes);
 		if (decoded == null) {
 			return Optional.empty();
@@ -74,7 +89,7 @@ public final class ImageThumbnails {
 			return Optional.empty();
 		}
 
-		double scale = Math.min(1.0, (double) MAX_EDGE_PX / Math.max(width, height));
+		double scale = Math.min(1.0, (double) maxEdgePx / Math.max(width, height));
 		int targetWidth = Math.max(1, (int) Math.round(width * scale));
 		int targetHeight = Math.max(1, (int) Math.round(height * scale));
 
@@ -95,12 +110,20 @@ public final class ImageThumbnails {
 	}
 
 	public static String thumbnailKey(String originalObjectKey) {
+		return derivativeKey(originalObjectKey, THUMB_SUFFIX);
+	}
+
+	public static String previewKey(String originalObjectKey) {
+		return derivativeKey(originalObjectKey, PREVIEW_SUFFIX);
+	}
+
+	private static String derivativeKey(String originalObjectKey, String suffix) {
 		String key = S3Keys.normalize(originalObjectKey);
 		int slash = key.lastIndexOf('/');
 		if (slash < 0) {
-			return key + THUMB_SUFFIX;
+			return key + suffix;
 		}
-		return key.substring(0, slash + 1) + key.substring(slash + 1) + THUMB_SUFFIX;
+		return key.substring(0, slash + 1) + key.substring(slash + 1) + suffix;
 	}
 
 	private static BufferedImage readImage(byte[] imageBytes) throws IOException {

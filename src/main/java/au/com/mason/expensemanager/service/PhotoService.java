@@ -677,7 +677,7 @@ public class PhotoService {
 		if (!isUnderPhotosRoot(document.getFolderPath())) {
 			throw new IllegalArgumentException("Document is not a photo");
 		}
-		deleteThumbnailIfPresent(document);
+		deleteImageDerivativesIfPresent(document);
 		documentService.deleteDocument(document);
 		LOGGER.info("Deleted photo media {}", id);
 	}
@@ -708,7 +708,7 @@ public class PhotoService {
 
 		for (Document child : children) {
 			if (!child.isFolder()) {
-				deleteThumbnailIfPresent(child);
+				deleteImageDerivativesIfPresent(child);
 			}
 			documentService.deleteDocument(child);
 		}
@@ -717,16 +717,20 @@ public class PhotoService {
 		LOGGER.info("Deleted photo folder {} ({}) with {} children", folderId, fullPath, children.size());
 	}
 
-	private void deleteThumbnailIfPresent(Document document) {
+	private void deleteImageDerivativesIfPresent(Document document) {
 		if (document == null || document.isFolder() || !isImageDocument(document)) {
 			return;
 		}
-		String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
-		if (StringUtils.isBlank(thumbKey)) {
+		deleteObjectIfPresent(ImageThumbnails.thumbnailKey(document.getFilePath()));
+		deleteObjectIfPresent(ImageThumbnails.previewKey(document.getFilePath()));
+	}
+
+	private void deleteObjectIfPresent(String key) {
+		if (StringUtils.isBlank(key)) {
 			return;
 		}
-		if (s3Service.objectExists(thumbKey)) {
-			s3Service.deleteObject(thumbKey);
+		if (s3Service.objectExists(key)) {
+			s3Service.deleteObject(key);
 		}
 	}
 
@@ -794,6 +798,52 @@ public class PhotoService {
 	}
 
 	public byte[] getThumbnailBytes(UUID id) throws Exception {
+		Document document = requirePhotosImage(id);
+		String originalKey = document.getFilePath();
+		String thumbKey = ImageThumbnails.thumbnailKey(originalKey);
+		if (s3Service.objectExists(thumbKey)) {
+			return s3Service.getObjectAsBytes(thumbKey);
+		}
+		byte[] original = s3Service.getObjectAsBytes(originalKey);
+		cacheMissingDerivatives(id, originalKey, original);
+		if (s3Service.objectExists(thumbKey)) {
+			return s3Service.getObjectAsBytes(thumbKey);
+		}
+		Optional<byte[]> generated = ImageThumbnails.createJpegThumbnail(original);
+		return generated.orElse(original);
+	}
+
+	/**
+	 * Screen-sized JPEG for viewing. Avoids downloading multi‑MB camera originals
+	 * just to display a photo.
+	 */
+	public byte[] getPreviewBytes(UUID id) throws Exception {
+		Document document = requirePhotosImage(id);
+		String originalKey = document.getFilePath();
+		String previewKey = ImageThumbnails.previewKey(originalKey);
+		if (s3Service.objectExists(previewKey)) {
+			return s3Service.getObjectAsBytes(previewKey);
+		}
+		byte[] original = s3Service.getObjectAsBytes(originalKey);
+		cacheMissingDerivatives(id, originalKey, original);
+		if (s3Service.objectExists(previewKey)) {
+			return s3Service.getObjectAsBytes(previewKey);
+		}
+		Optional<byte[]> generated = ImageThumbnails.createJpegPreview(original);
+		return generated.orElse(original);
+	}
+
+	public String getThumbnailContentType(UUID id) throws Exception {
+		requirePhotosImage(id);
+		return ImageThumbnails.THUMB_CONTENT_TYPE;
+	}
+
+	public String getPreviewContentType(UUID id) throws Exception {
+		requirePhotosImage(id);
+		return ImageThumbnails.PREVIEW_CONTENT_TYPE;
+	}
+
+	private Document requirePhotosImage(UUID id) throws Exception {
 		Document document = documentService.getById(id);
 		if (document == null || document.isFolder()) {
 			throw new IllegalArgumentException("Photo not found");
@@ -802,37 +852,33 @@ public class PhotoService {
 			throw new IllegalArgumentException("Document is not a photo");
 		}
 		if (isVideoDocument(document)) {
-			throw new IllegalArgumentException("Videos do not have image thumbnails");
+			throw new IllegalArgumentException("Videos do not have image previews");
 		}
-
-		String originalKey = document.getFilePath();
-		String thumbKey = ImageThumbnails.thumbnailKey(originalKey);
-		if (s3Service.objectExists(thumbKey)) {
-			return s3Service.getObjectAsBytes(thumbKey);
+		if (!isImageDocument(document)) {
+			throw new IllegalArgumentException("Document is not a photo");
 		}
-		byte[] original = s3Service.getObjectAsBytes(originalKey);
-		Optional<byte[]> generated = ImageThumbnails.createJpegThumbnail(original);
-		if (generated.isPresent()) {
-			try {
-				s3Service.putObject(thumbKey, generated.get(), ImageThumbnails.THUMB_CONTENT_TYPE);
-			} catch (Exception e) {
-				LOGGER.warn("Failed to cache thumbnail for photo " + id, e);
-			}
-			return generated.get();
-		}
-		return original;
+		return document;
 	}
 
-	public String getThumbnailContentType(UUID id) throws Exception {
-		Document document = documentService.getById(id);
-		if (isVideoDocument(document)) {
-			return "application/octet-stream";
+	private void cacheMissingDerivatives(UUID id, String originalKey, byte[] original) {
+		try {
+			String thumbKey = ImageThumbnails.thumbnailKey(originalKey);
+			if (!s3Service.objectExists(thumbKey)) {
+				Optional<byte[]> thumb = ImageThumbnails.createJpegThumbnail(original);
+				if (thumb.isPresent()) {
+					s3Service.putObject(thumbKey, thumb.get(), ImageThumbnails.THUMB_CONTENT_TYPE);
+				}
+			}
+			String previewKey = ImageThumbnails.previewKey(originalKey);
+			if (!s3Service.objectExists(previewKey)) {
+				Optional<byte[]> preview = ImageThumbnails.createJpegPreview(original);
+				if (preview.isPresent()) {
+					s3Service.putObject(previewKey, preview.get(), ImageThumbnails.PREVIEW_CONTENT_TYPE);
+				}
+			}
+		} catch (Exception e) {
+			LOGGER.warn("Failed to cache image derivatives for photo " + id, e);
 		}
-		String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
-		if (s3Service.objectExists(thumbKey)) {
-			return ImageThumbnails.THUMB_CONTENT_TYPE;
-		}
-		return ImageThumbnails.THUMB_CONTENT_TYPE;
 	}
 
 	private void queueThumbnail(Document saved, byte[] imageBytes) {
@@ -841,20 +887,27 @@ public class PhotoService {
 		}
 		String filePath = saved.getFilePath();
 		UUID id = saved.getId();
-		thumbnailExecutor.execute(() -> storeThumbnail(id, filePath, imageBytes));
+		thumbnailExecutor.execute(() -> storeImageDerivatives(id, filePath, imageBytes));
 	}
 
-	private void storeThumbnail(UUID id, String filePath, byte[] imageBytes) {
+	private void storeImageDerivatives(UUID id, String filePath, byte[] imageBytes) {
 		try {
 			Optional<byte[]> thumb = ImageThumbnails.createJpegThumbnail(imageBytes);
-			if (thumb.isEmpty()) {
+			if (thumb.isPresent()) {
+				s3Service.putObject(ImageThumbnails.thumbnailKey(filePath), thumb.get(),
+					ImageThumbnails.THUMB_CONTENT_TYPE);
+			} else {
 				LOGGER.info("No thumbnail generated for photo {}", id);
-				return;
 			}
-			String thumbKey = ImageThumbnails.thumbnailKey(filePath);
-			s3Service.putObject(thumbKey, thumb.get(), ImageThumbnails.THUMB_CONTENT_TYPE);
+			Optional<byte[]> preview = ImageThumbnails.createJpegPreview(imageBytes);
+			if (preview.isPresent()) {
+				s3Service.putObject(ImageThumbnails.previewKey(filePath), preview.get(),
+					ImageThumbnails.PREVIEW_CONTENT_TYPE);
+			} else {
+				LOGGER.info("No preview generated for photo {}", id);
+			}
 		} catch (Exception e) {
-			LOGGER.warn("Failed to create thumbnail for photo " + id, e);
+			LOGGER.warn("Failed to create image derivatives for photo " + id, e);
 		}
 	}
 

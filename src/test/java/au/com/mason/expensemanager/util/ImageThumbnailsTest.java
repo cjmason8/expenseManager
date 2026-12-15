@@ -31,6 +31,11 @@ class ImageThumbnailsTest {
 	}
 
 	@Test
+	void previewKey_appendsSuffix() {
+		assertEquals("expenseManager/photos/abc_preview.jpg", ImageThumbnails.previewKey("expenseManager/photos/abc"));
+	}
+
+	@Test
 	void createJpegThumbnail_shrinksLargeImage() throws Exception {
 		BufferedImage source = new BufferedImage(800, 600, BufferedImage.TYPE_INT_RGB);
 		ByteArrayOutputStream out = new ByteArrayOutputStream();

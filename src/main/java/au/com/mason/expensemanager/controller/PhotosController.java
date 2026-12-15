@@ -171,6 +171,17 @@ public class PhotosController {
 		return new ResponseEntity<>(body, headers, HttpStatus.OK);
 	}
 
+	@GetMapping(value = "/photos/{id}/preview")
+	ResponseEntity<byte[]> preview(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController preview - " + id);
+		byte[] body = photoService.getPreviewBytes(id);
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.parseMediaType(photoService.getPreviewContentType(id)));
+		headers.setCacheControl("private, max-age=86400");
+		LOGGER.info("leaving PhotosController preview - " + id + " bytes=" + body.length);
+		return new ResponseEntity<>(body, headers, HttpStatus.OK);
+	}
+
 	/**
 	 * Streams original photo/video bytes from S3 so the browser can start receiving
 	 * data without the server buffering the whole file first.
