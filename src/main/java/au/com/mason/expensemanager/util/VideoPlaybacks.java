@@ -1,8 +1,11 @@
 package au.com.mason.expensemanager.util;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
@@ -11,12 +14,13 @@ import org.apache.logging.log4j.Logger;
 
 /**
  * Browser-friendly video playback helpers. Chromium will not play many iPhone
- * {@code .mov} files (HEVC / {@code video/quicktime}). Convert to H.264 MP4 for
- * reliable HTML5 playback.
+ * {@code .mov} files (HEVC / {@code video/quicktime}). Convert to H.264/AAC MP4
+ * for reliable HTML5 playback with audio.
  */
 public final class VideoPlaybacks {
 
-	public static final String PLAYBACK_SUFFIX = "_playback.mp4";
+	/** Bumped so silent/video-only `_playback.mp4` caches are not reused. */
+	public static final String PLAYBACK_SUFFIX = "_playback_a.mp4";
 	public static final String PLAYBACK_CONTENT_TYPE = "video/mp4";
 
 	private static final Logger LOGGER = LogManager.getLogger(VideoPlaybacks.class);
@@ -57,31 +61,70 @@ public final class VideoPlaybacks {
 
 	/**
 	 * Encodes {@code input} to an H.264/AAC MP4 at {@code output} for browser
-	 * playback. Stream-copy is intentionally not used — HEVC-in-MP4 still fails in
-	 * Chromium.
+	 * playback. Prefers keeping audio; falls back to video-only if audio encode
+	 * fails. Stream-copy is not used — HEVC still fails in Chromium.
 	 */
 	public static boolean encodeBrowserMp4(Path input, Path output) throws IOException, InterruptedException {
 		if (input == null || output == null || !Files.isRegularFile(input)) {
 			return false;
 		}
 		Files.createDirectories(output.getParent() != null ? output.getParent() : Path.of("."));
-		Files.deleteIfExists(output);
+		if (runFfmpeg(input, output, true)) {
+			return true;
+		}
+		LOGGER.info("ffmpeg encode with audio failed for {}; retrying video-only", input.getFileName());
+		return runFfmpeg(input, output, false);
+	}
 
-		ProcessBuilder builder = new ProcessBuilder("ffmpeg", "-y", "-i", input.toAbsolutePath().toString(), "-map",
-			"0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-			"-c:a", "aac", "-ac", "2", "-movflags", "+faststart", output.toAbsolutePath().toString());
+	private static boolean runFfmpeg(Path input, Path output, boolean withAudio)
+		throws IOException, InterruptedException {
+		Files.deleteIfExists(output);
+		List<String> command = new ArrayList<>();
+		command.add("ffmpeg");
+		command.add("-y");
+		command.add("-i");
+		command.add(input.toAbsolutePath().toString());
+		// Default stream selection (best video + best audio) — avoid optional
+		// `-map 0:a:0?` which produced silent MP4s on Alpine ffmpeg.
+		command.add("-c:v");
+		command.add("libx264");
+		command.add("-preset");
+		command.add("veryfast");
+		command.add("-crf");
+		command.add("23");
+		command.add("-pix_fmt");
+		command.add("yuv420p");
+		if (withAudio) {
+			command.add("-c:a");
+			command.add("aac");
+			command.add("-b:a");
+			command.add("192k");
+		} else {
+			command.add("-an");
+		}
+		command.add("-movflags");
+		command.add("+faststart");
+		command.add(output.toAbsolutePath().toString());
+
+		ProcessBuilder builder = new ProcessBuilder(command);
 		builder.redirectErrorStream(true);
 		Process process = builder.start();
-		process.getInputStream().transferTo(java.io.OutputStream.nullOutputStream());
+		ByteArrayOutputStream log = new ByteArrayOutputStream();
+		process.getInputStream().transferTo(log);
 		boolean finished = process.waitFor(FFMPEG_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 		if (!finished) {
 			process.destroyForcibly();
-			LOGGER.warn("ffmpeg timed out encoding {}", input.getFileName());
+			LOGGER.warn("ffmpeg timed out encoding {} (audio={})", input.getFileName(), withAudio);
 			Files.deleteIfExists(output);
 			return false;
 		}
 		if (process.exitValue() != 0 || !Files.isRegularFile(output) || Files.size(output) == 0) {
-			LOGGER.warn("ffmpeg failed encoding {} (exit={})", input.getFileName(), process.exitValue());
+			String detail = log.toString(java.nio.charset.StandardCharsets.UTF_8);
+			if (detail.length() > 800) {
+				detail = detail.substring(detail.length() - 800);
+			}
+			LOGGER.warn("ffmpeg failed encoding {} (audio={}, exit={}): {}", input.getFileName(), withAudio,
+				process.exitValue(), detail);
 			Files.deleteIfExists(output);
 			return false;
 		}

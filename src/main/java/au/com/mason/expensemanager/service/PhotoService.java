@@ -740,6 +740,7 @@ public class PhotoService {
 		}
 		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
 			deleteObjectIfPresent(VideoPlaybacks.playbackKey(document.getFilePath()));
+			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath()));
 		}
 	}
 
@@ -850,7 +851,9 @@ public class PhotoService {
 						return;
 					}
 					s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
-					LOGGER.info("Cached MOV H.264 playback MP4 for {}", document.getId());
+					// Drop earlier silent `_playback.mp4` derivatives if present.
+					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath()));
+					LOGGER.info("Cached MOV H.264/AAC playback MP4 for {}", document.getId());
 				} catch (Exception e) {
 					LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
 				} finally {
@@ -877,6 +880,20 @@ public class PhotoService {
 		} catch (Exception ignored) {
 			// best-effort cleanup
 		}
+	}
+
+	/**
+	 * Previous silent/video-only derivative key before audio-aware
+	 * `_playback_a.mp4`.
+	 */
+	private static String legacyMovPlaybackKey(String originalObjectKey) {
+		String key = S3Keys.normalize(originalObjectKey);
+		String suffix = "_playback.mp4";
+		int slash = key.lastIndexOf('/');
+		if (slash < 0) {
+			return key + suffix;
+		}
+		return key.substring(0, slash + 1) + key.substring(slash + 1) + suffix;
 	}
 
 	public Document requirePhotosMedia(UUID id) throws Exception {
