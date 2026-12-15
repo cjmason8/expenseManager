@@ -740,8 +740,9 @@ public class PhotoService {
 		}
 		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
 			deleteObjectIfPresent(VideoPlaybacks.playbackKey(document.getFilePath()));
-			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback.mp4"));
-			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback_a.mp4"));
+			for (String legacySuffix : VideoPlaybacks.LEGACY_PLAYBACK_SUFFIXES) {
+				deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), legacySuffix));
+			}
 		}
 	}
 
@@ -807,10 +808,8 @@ public class PhotoService {
 		if (!VideoPlaybacks.isMovFileName(document.getFileName())) {
 			return s3Service.getObjectStream(document.getFilePath());
 		}
+		ensureMovPlaybackDerivative(document);
 		String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
-		if (!s3Service.objectExists(playbackKey)) {
-			ensureMovPlaybackDerivative(document);
-		}
 		if (!s3Service.objectExists(playbackKey)) {
 			if (!VideoPlaybacks.isFfmpegAvailable()) {
 				throw new IllegalStateException(
@@ -834,6 +833,7 @@ public class PhotoService {
 		synchronized (lock) {
 			try {
 				String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
+				// Current suffix (_playback_c) is only written after an audio check.
 				if (s3Service.objectExists(playbackKey)) {
 					return;
 				}
@@ -851,10 +851,14 @@ public class PhotoService {
 						LOGGER.warn("Failed to encode MOV to H.264 MP4 for playback {}", document.getId());
 						return;
 					}
+					if (!VideoPlaybacks.fileHasAudio(output)) {
+						LOGGER.warn("Refusing to cache silent playback MP4 for {}", document.getId());
+						return;
+					}
 					s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
-					// Drop earlier silent playback derivatives if present.
-					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback.mp4"));
-					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback_a.mp4"));
+					for (String legacySuffix : VideoPlaybacks.LEGACY_PLAYBACK_SUFFIXES) {
+						deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), legacySuffix));
+					}
 					LOGGER.info("Cached MOV H.264/AAC playback MP4 for {}", document.getId());
 				} catch (Exception e) {
 					LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);

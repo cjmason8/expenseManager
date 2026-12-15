@@ -27,8 +27,15 @@ import org.apache.logging.log4j.Logger;
 public final class VideoPlaybacks {
 
 	/** Bumped whenever playback encode semantics change (invalidate bad caches). */
-	public static final String PLAYBACK_SUFFIX = "_playback_b.mp4";
+	public static final String PLAYBACK_SUFFIX = "_playback_c.mp4";
 	public static final String PLAYBACK_CONTENT_TYPE = "video/mp4";
+
+	/**
+	 * Older derivative suffixes that may be silent / wrong; deleted after a good
+	 * encode.
+	 */
+	public static final List<String> LEGACY_PLAYBACK_SUFFIXES = List.of("_playback.mp4", "_playback_a.mp4",
+		"_playback_b.mp4");
 
 	private static final Logger LOGGER = LogManager.getLogger(VideoPlaybacks.class);
 	private static final long FFMPEG_TIMEOUT_SECONDS = 600;
@@ -214,13 +221,20 @@ public final class VideoPlaybacks {
 		return other;
 	}
 
-	private static boolean outputHasAudio(Path output) throws IOException, InterruptedException {
+	public static boolean fileHasAudio(Path mediaFile) throws IOException, InterruptedException {
+		if (mediaFile == null || !Files.isRegularFile(mediaFile)) {
+			return false;
+		}
 		CommandResult result = runCommand(List.of("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-			"stream=codec_type", "-of", "csv=p=0", output.toAbsolutePath().toString()), FFPROBE_TIMEOUT_SECONDS);
+			"stream=codec_type", "-of", "csv=p=0", mediaFile.toAbsolutePath().toString()), FFPROBE_TIMEOUT_SECONDS);
 		if (!result.finished() || result.exitCode() != 0) {
 			return false;
 		}
 		return result.output().toLowerCase(Locale.ROOT).contains("audio");
+	}
+
+	private static boolean outputHasAudio(Path output) throws IOException, InterruptedException {
+		return fileHasAudio(output);
 	}
 
 	private static boolean commandSucceeds(List<String> command, long timeoutSeconds) {

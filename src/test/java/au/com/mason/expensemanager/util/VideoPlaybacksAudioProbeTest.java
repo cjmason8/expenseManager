@@ -11,7 +11,7 @@ class VideoPlaybacksAudioProbeTest {
 
 	@Test
 	void playbackKey_usesCurrentSuffix() {
-		assertTrue(VideoPlaybacks.playbackKey("expenseManager/photos/abc").endsWith("_playback_b.mp4"));
+		assertTrue(VideoPlaybacks.playbackKey("expenseManager/photos/abc").endsWith("_playback_c.mp4"));
 	}
 
 	@Test
