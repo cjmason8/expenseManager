@@ -1,11 +1,16 @@
 package au.com.mason.expensemanager.dto;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class SearchParamsDto {
 	private RefDataDto transactionType;
 	private String keyWords;
 	private String metaDataChunk;
 	private String startDateString;
 	private String endDateString;
+	/** Photo search: file extensions such as jpeg, png, mp4, mov. */
+	private List<String> fileTypes = new ArrayList<>();
 
 	public RefDataDto getTransactionType() {
 		return transactionType;
@@ -45,6 +50,14 @@ public class SearchParamsDto {
 
 	public void setEndDateString(String endDateString) {
 		this.endDateString = endDateString;
+	}
+
+	public List<String> getFileTypes() {
+		return fileTypes;
+	}
+
+	public void setFileTypes(List<String> fileTypes) {
+		this.fileTypes = fileTypes != null ? fileTypes : new ArrayList<>();
 	}
 
 }

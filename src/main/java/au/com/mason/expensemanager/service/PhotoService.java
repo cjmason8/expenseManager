@@ -4,6 +4,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -98,8 +99,9 @@ public class PhotoService {
 		LocalDate searchFrom = PhotoDateMetadata.parseFlexible(searchParamsDto.getStartDateString()).orElse(null);
 		LocalDate searchTo = PhotoDateMetadata.parseFlexible(searchParamsDto.getEndDateString()).orElse(null);
 		boolean hasDateFilter = searchFrom != null || searchTo != null;
+		boolean hasTypeFilter = searchParamsDto.getFileTypes() != null && !searchParamsDto.getFileTypes().isEmpty();
 		boolean emptyQuery = StringUtils.isBlank(searchParamsDto.getKeyWords())
-			&& StringUtils.isBlank(searchParamsDto.getMetaDataChunk()) && !hasDateFilter;
+			&& StringUtils.isBlank(searchParamsDto.getMetaDataChunk()) && !hasDateFilter && !hasTypeFilter;
 
 		if (emptyQuery) {
 			return defaultResultsByDate();
@@ -1050,6 +1052,8 @@ public class PhotoService {
 			metaCriteria.remove(PhotoDateMetadata.DATE_TO_KEY);
 		}
 		boolean hasDateFilter = searchFrom != null || searchTo != null;
+		Set<String> fileTypes = normalizeFileTypes(searchParamsDto.getFileTypes());
+		boolean hasTypeFilter = !fileTypes.isEmpty();
 		List<Document> matched = new ArrayList<>();
 		for (Document document : candidates) {
 			if (!StringUtils.isBlank(keywords) && !keywordsMatch(document, keywords)) {
@@ -1062,9 +1066,47 @@ public class PhotoService {
 			if (hasDateFilter && !PhotoDateMetadata.overlaps(document.getMetaData(), searchFrom, searchTo)) {
 				continue;
 			}
+			if (hasTypeFilter && (document.isFolder() || !fileTypeMatches(document.getFileName(), fileTypes))) {
+				continue;
+			}
 			matched.add(document);
 		}
 		return matched;
+	}
+
+	private static Set<String> normalizeFileTypes(List<String> rawTypes) {
+		Set<String> types = new HashSet<>();
+		if (rawTypes == null) {
+			return types;
+		}
+		for (String raw : rawTypes) {
+			if (StringUtils.isBlank(raw)) {
+				continue;
+			}
+			String type = raw.trim().toLowerCase(Locale.ROOT);
+			if (type.startsWith(".")) {
+				type = type.substring(1);
+			}
+			if ("jpg".equals(type) || "jpeg".equals(type)) {
+				types.add("jpg");
+				types.add("jpeg");
+			} else {
+				types.add(type);
+			}
+		}
+		return types;
+	}
+
+	private static boolean fileTypeMatches(String fileName, Set<String> fileTypes) {
+		if (fileName == null || fileTypes.isEmpty()) {
+			return false;
+		}
+		int dot = fileName.lastIndexOf('.');
+		if (dot < 0 || dot == fileName.length() - 1) {
+			return false;
+		}
+		String extension = fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+		return fileTypes.contains(extension);
 	}
 
 	/**
