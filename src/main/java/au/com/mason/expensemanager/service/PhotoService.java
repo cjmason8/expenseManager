@@ -740,7 +740,8 @@ public class PhotoService {
 		}
 		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
 			deleteObjectIfPresent(VideoPlaybacks.playbackKey(document.getFilePath()));
-			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath()));
+			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback.mp4"));
+			deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback_a.mp4"));
 		}
 	}
 
@@ -851,8 +852,9 @@ public class PhotoService {
 						return;
 					}
 					s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
-					// Drop earlier silent `_playback.mp4` derivatives if present.
-					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath()));
+					// Drop earlier silent playback derivatives if present.
+					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback.mp4"));
+					deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), "_playback_a.mp4"));
 					LOGGER.info("Cached MOV H.264/AAC playback MP4 for {}", document.getId());
 				} catch (Exception e) {
 					LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
@@ -882,13 +884,8 @@ public class PhotoService {
 		}
 	}
 
-	/**
-	 * Previous silent/video-only derivative key before audio-aware
-	 * `_playback_a.mp4`.
-	 */
-	private static String legacyMovPlaybackKey(String originalObjectKey) {
+	private static String legacyMovPlaybackKey(String originalObjectKey, String suffix) {
 		String key = S3Keys.normalize(originalObjectKey);
-		String suffix = "_playback.mp4";
 		int slash = key.lastIndexOf('/');
 		if (slash < 0) {
 			return key + suffix;
