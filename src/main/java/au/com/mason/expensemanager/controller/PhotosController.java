@@ -191,8 +191,23 @@ public class PhotosController {
 		LOGGER.info("entering PhotosController content - " + id);
 		Document document = photoService.requirePhotosMedia(id);
 		ResponseInputStream<GetObjectResponse> stream = photoService.openMediaStream(document);
+		return streamMedia(document, stream, photoService.getMediaContentType(document), id, "content");
+	}
+
+	/**
+	 * Browser playback stream. For MOV, prefers a remuxed MP4 when available.
+	 */
+	@GetMapping(value = "/photos/{id}/playback")
+	ResponseEntity<StreamingResponseBody> playback(@PathVariable UUID id) throws Exception {
+		LOGGER.info("entering PhotosController playback - " + id);
+		Document document = photoService.requirePhotosMedia(id);
+		ResponseInputStream<GetObjectResponse> stream = photoService.openPlaybackStream(document);
+		return streamMedia(document, stream, photoService.getPlaybackContentType(document), id, "playback");
+	}
+
+	private ResponseEntity<StreamingResponseBody> streamMedia(Document document,
+		ResponseInputStream<GetObjectResponse> stream, String contentType, UUID id, String label) {
 		long contentLength = stream.response().contentLength();
-		String contentType = photoService.getMediaContentType(document);
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.parseMediaType(contentType));
@@ -209,7 +224,7 @@ public class PhotosController {
 				outputStream.flush();
 			}
 		};
-		LOGGER.info("leaving PhotosController content - " + id);
+		LOGGER.info("leaving PhotosController {} - {}", label, id);
 		return new ResponseEntity<>(body, headers, HttpStatus.OK);
 	}
 

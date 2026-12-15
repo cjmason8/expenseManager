@@ -1,5 +1,7 @@
 package au.com.mason.expensemanager.service;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -44,6 +46,7 @@ import au.com.mason.expensemanager.util.ImageOrientations;
 import au.com.mason.expensemanager.util.ImageThumbnails;
 import au.com.mason.expensemanager.util.PhotoDateMetadata;
 import au.com.mason.expensemanager.util.S3Keys;
+import au.com.mason.expensemanager.util.VideoPlaybacks;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -249,6 +252,7 @@ public class PhotoService {
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
 				queueThumbnail(saved, bytes);
 			}
+			queueMovPlayback(saved);
 			uploaded.add(toDto(saved));
 		}
 
@@ -391,6 +395,7 @@ public class PhotoService {
 					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
 						queueThumbnail(saved, bytes);
 					}
+					queueMovPlayback(saved);
 				}
 
 				markJobFileUploaded(job, jobFile);
@@ -720,11 +725,16 @@ public class PhotoService {
 	}
 
 	private void deleteImageDerivativesIfPresent(Document document) {
-		if (document == null || document.isFolder() || !isImageDocument(document)) {
+		if (document == null || document.isFolder()) {
 			return;
 		}
-		deleteObjectIfPresent(ImageThumbnails.thumbnailKey(document.getFilePath()));
-		deleteObjectIfPresent(ImageThumbnails.previewKey(document.getFilePath()));
+		if (isImageDocument(document)) {
+			deleteObjectIfPresent(ImageThumbnails.thumbnailKey(document.getFilePath()));
+			deleteObjectIfPresent(ImageThumbnails.previewKey(document.getFilePath()));
+		}
+		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
+			deleteObjectIfPresent(VideoPlaybacks.playbackKey(document.getFilePath()));
+		}
 	}
 
 	private void deleteObjectIfPresent(String key) {
@@ -779,6 +789,70 @@ public class PhotoService {
 	 */
 	public ResponseInputStream<GetObjectResponse> openMediaStream(Document document) {
 		return s3Service.getObjectStream(document.getFilePath());
+	}
+
+	/**
+	 * Stream best-effort browser playback bytes. MOV prefers a remuxed MP4
+	 * derivative when ffmpeg can produce one; otherwise streams the original with a
+	 * {@code video/mp4} content type.
+	 */
+	public ResponseInputStream<GetObjectResponse> openPlaybackStream(Document document) {
+		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
+			String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
+			if (s3Service.objectExists(playbackKey)) {
+				return s3Service.getObjectStream(playbackKey);
+			}
+			// Remux in the background for next open; serve original as video/mp4 now.
+			queueMovPlayback(document);
+		}
+		return s3Service.getObjectStream(document.getFilePath());
+	}
+
+	public String getPlaybackContentType(Document document) {
+		return VideoPlaybacks.PLAYBACK_CONTENT_TYPE;
+	}
+
+	private void ensureMovPlaybackDerivative(Document document) {
+		if (document == null || !VideoPlaybacks.isMovFileName(document.getFileName())) {
+			return;
+		}
+		String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
+		if (s3Service.objectExists(playbackKey)) {
+			return;
+		}
+		if (!VideoPlaybacks.isFfmpegAvailable()) {
+			LOGGER.info("ffmpeg not available; serving original MOV for {}", document.getId());
+			return;
+		}
+		Path tempDir = null;
+		try {
+			tempDir = Files.createTempDirectory("mov-playback-");
+			Path input = tempDir.resolve("source.mov");
+			Path output = tempDir.resolve("playback.mp4");
+			Files.write(input, s3Service.getObjectAsBytes(document.getFilePath()));
+			if (!VideoPlaybacks.remuxToMp4(input, output)) {
+				LOGGER.warn("Failed to remux MOV to MP4 for playback {}", document.getId());
+				return;
+			}
+			s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
+			LOGGER.info("Cached MOV playback MP4 for {}", document.getId());
+		} catch (Exception e) {
+			LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
+		} finally {
+			if (tempDir != null) {
+				try {
+					Files.walk(tempDir).sorted(Comparator.reverseOrder()).forEach(path -> {
+						try {
+							Files.deleteIfExists(path);
+						} catch (Exception ignored) {
+							// best-effort cleanup
+						}
+					});
+				} catch (Exception ignored) {
+					// best-effort cleanup
+				}
+			}
+		}
 	}
 
 	public Document requirePhotosMedia(UUID id) throws Exception {
@@ -890,6 +964,13 @@ public class PhotoService {
 		String filePath = saved.getFilePath();
 		UUID id = saved.getId();
 		thumbnailExecutor.execute(() -> storeImageDerivatives(id, filePath, imageBytes));
+	}
+
+	private void queueMovPlayback(Document saved) {
+		if (saved == null || saved.getId() == null || !VideoPlaybacks.isMovFileName(saved.getFileName())) {
+			return;
+		}
+		thumbnailExecutor.execute(() -> ensureMovPlaybackDerivative(saved));
 	}
 
 	private void storeImageDerivatives(UUID id, String filePath, byte[] imageBytes) {
@@ -1237,11 +1318,10 @@ public class PhotoService {
 			return "application/octet-stream";
 		}
 		String lower = fileName.toLowerCase(Locale.ROOT);
-		if (lower.endsWith(".mp4")) {
+		if (lower.endsWith(".mp4") || lower.endsWith(".mov")) {
+			// Serve MOV as video/mp4 — Chromium rejects video/quicktime even when the
+			// bitstream is H.264 that it can otherwise play.
 			return "video/mp4";
-		}
-		if (lower.endsWith(".mov")) {
-			return "video/quicktime";
 		}
 		if (lower.endsWith(".png")) {
 			return "image/png";
