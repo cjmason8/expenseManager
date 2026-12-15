@@ -833,7 +833,7 @@ public class PhotoService {
 		synchronized (lock) {
 			try {
 				String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
-				// Current suffix (_playback_c) is only written after an audio check.
+				// Current suffix (_playback_d) is only written after an audio check.
 				if (s3Service.objectExists(playbackKey)) {
 					return;
 				}
