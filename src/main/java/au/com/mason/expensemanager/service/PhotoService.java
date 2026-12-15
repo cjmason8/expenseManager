@@ -53,7 +53,6 @@ public class PhotoService {
 	public static final String PHOTOS_ROOT = "/docs/expenseManager/photos";
 	/** Default (empty-query) results: newest folders/loose media, capped. */
 	public static final int DEFAULT_RESULTS_LIMIT = 20;
-	private static final int DEFAULT_RESULTS_SCAN_LIMIT = 400;
 
 	/** Metadata keys included in Keywords search (with fileName). */
 	private static final String META_PLACE_KEY = "place";
@@ -126,61 +125,52 @@ public class PhotoService {
 	}
 
 	/**
-	 * Default results: newest activity first. Album contents collapse to the
-	 * top-level folder under the photos root; loose root media still appear as
-	 * photos/videos. Capped at {@link #DEFAULT_RESULTS_LIMIT} items.
+	 * Default results: top-level folders and loose root media under the photos
+	 * root, ordered by album/capture date descending ({@code dateTo}, then
+	 * {@code dateFrom}, then {@code created}), capped at
+	 * {@link #DEFAULT_RESULTS_LIMIT}.
 	 */
 	private PhotoSearchResultsDto defaultResultsByDate() {
-		List<Document> recentFiles = documentDao.findRecentFilesUnderFolderPath(PHOTOS_ROOT,
-			DEFAULT_RESULTS_SCAN_LIMIT);
-		List<Document> orderedFolders = new ArrayList<>();
-		List<Document> orderedLoosePhotos = new ArrayList<>();
-		List<Document> orderedLooseVideos = new ArrayList<>();
-		LinkedHashMap<UUID, Boolean> seenFolders = new LinkedHashMap<>();
-		int itemCount = 0;
+		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
+		documentService.hydrateDocuments(rootItems);
 
-		for (Document file : recentFiles) {
-			if (!isMediaDocument(file) || itemCount >= DEFAULT_RESULTS_LIMIT) {
-				if (itemCount >= DEFAULT_RESULTS_LIMIT) {
-					break;
-				}
-				continue;
+		List<Document> candidates = new ArrayList<>();
+		for (Document document : rootItems) {
+			if (document.isFolder() || isMediaDocument(document)) {
+				candidates.add(document);
 			}
-			String parent = S3Keys.toUiFolderPath(file.getFolderPath());
-			if (PHOTOS_ROOT.equals(parent)) {
-				if (isVideoDocument(file)) {
-					orderedLooseVideos.add(file);
-				} else {
-					orderedLoosePhotos.add(file);
-				}
-				itemCount++;
-				continue;
-			}
-			if (parent == null || !parent.startsWith(PHOTOS_ROOT + "/")) {
-				continue;
-			}
-			String relative = parent.substring(PHOTOS_ROOT.length() + 1);
-			String topFolderName = relative.split("/")[0];
-			if (topFolderName.isBlank()) {
-				continue;
-			}
-			Document folder = documentDao.getFolder(PHOTOS_ROOT, topFolderName);
-			if (folder == null || folder.getId() == null || seenFolders.containsKey(folder.getId())) {
-				continue;
-			}
-			seenFolders.put(folder.getId(), Boolean.TRUE);
-			orderedFolders.add(folder);
-			itemCount++;
 		}
 
-		documentService.hydrateDocuments(orderedFolders);
-		documentService.hydrateDocuments(orderedLoosePhotos);
-		documentService.hydrateDocuments(orderedLooseVideos);
-		List<DocumentDto> folderDtos = orderedFolders.stream().map(this::toDto).toList();
-		List<DocumentDto> photoDtos = orderedLoosePhotos.stream().map(this::toDto).toList();
-		List<DocumentDto> videoDtos = orderedLooseVideos.stream().map(this::toDto).toList();
+		candidates.sort(Comparator.comparing(this::resultSortDate, Comparator.reverseOrder())
+			.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
+
+		List<Document> top = candidates.stream().limit(DEFAULT_RESULTS_LIMIT).toList();
+		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
+		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
+			.map(this::toDto).toList();
+		List<DocumentDto> videoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isVideoDocument)
+			.map(this::toDto).toList();
 		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos),
 			new ArrayList<>(videoDtos));
+	}
+
+	/**
+	 * Prefer album end date, then start, then upload created; undated sorts last.
+	 */
+	private LocalDate resultSortDate(Document document) {
+		Map<String, Object> metaData = document.getMetaData();
+		Optional<LocalDate> dateTo = PhotoDateMetadata.readDate(metaData, PhotoDateMetadata.DATE_TO_KEY);
+		if (dateTo.isPresent()) {
+			return dateTo.get();
+		}
+		Optional<LocalDate> dateFrom = PhotoDateMetadata.readDate(metaData, PhotoDateMetadata.DATE_FROM_KEY);
+		if (dateFrom.isPresent()) {
+			return dateFrom.get();
+		}
+		if (document.getCreated() != null) {
+			return document.getCreated().toLocalDate();
+		}
+		return LocalDate.MIN;
 	}
 
 	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk)
