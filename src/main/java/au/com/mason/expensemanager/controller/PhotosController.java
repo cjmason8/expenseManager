@@ -195,14 +195,20 @@ public class PhotosController {
 	}
 
 	/**
-	 * Browser playback stream. For MOV, prefers a remuxed MP4 when available.
+	 * Browser playback stream. MOV is converted to H.264 MP4 when needed.
 	 */
 	@GetMapping(value = "/photos/{id}/playback")
-	ResponseEntity<StreamingResponseBody> playback(@PathVariable UUID id) throws Exception {
+	ResponseEntity<?> playback(@PathVariable UUID id) throws Exception {
 		LOGGER.info("entering PhotosController playback - " + id);
 		Document document = photoService.requirePhotosMedia(id);
-		ResponseInputStream<GetObjectResponse> stream = photoService.openPlaybackStream(document);
-		return streamMedia(document, stream, photoService.getPlaybackContentType(document), id, "playback");
+		try {
+			ResponseInputStream<GetObjectResponse> stream = photoService.openPlaybackStream(document);
+			return streamMedia(document, stream, photoService.getPlaybackContentType(document), id, "playback");
+		} catch (IllegalStateException e) {
+			LOGGER.warn("playback unavailable for {}: {}", id, e.getMessage());
+			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).contentType(MediaType.TEXT_PLAIN)
+				.body(e.getMessage());
+		}
 	}
 
 	private ResponseEntity<StreamingResponseBody> streamMedia(Document document,

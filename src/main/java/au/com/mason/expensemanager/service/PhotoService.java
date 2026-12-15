@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -81,6 +82,11 @@ public class PhotoService {
 		thread.setDaemon(true);
 		return thread;
 	});
+	/**
+	 * Serialize MOV→MP4 conversion per document so concurrent opens share one
+	 * encode.
+	 */
+	private final ConcurrentHashMap<UUID, Object> movPlaybackLocks = new ConcurrentHashMap<>();
 
 	public PhotoService(DocumentDao documentDao, DocumentService documentService, DocumentMapper documentMapper,
 		S3Service s3Service, PhotoUploadJobDao photoUploadJobDao, PhotoUploadJobFileDao photoUploadJobFileDao) {
@@ -792,20 +798,26 @@ public class PhotoService {
 	}
 
 	/**
-	 * Stream best-effort browser playback bytes. MOV prefers a remuxed MP4
-	 * derivative when ffmpeg can produce one; otherwise streams the original with a
-	 * {@code video/mp4} content type.
+	 * Stream browser playback bytes. MOV is converted to H.264 MP4 (ffmpeg) before
+	 * streaming — serving the original HEVC/QuickTime file fails in Chromium.
 	 */
 	public ResponseInputStream<GetObjectResponse> openPlaybackStream(Document document) {
-		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
-			String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
-			if (s3Service.objectExists(playbackKey)) {
-				return s3Service.getObjectStream(playbackKey);
-			}
-			// Remux in the background for next open; serve original as video/mp4 now.
-			queueMovPlayback(document);
+		if (!VideoPlaybacks.isMovFileName(document.getFileName())) {
+			return s3Service.getObjectStream(document.getFilePath());
 		}
-		return s3Service.getObjectStream(document.getFilePath());
+		String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
+		if (!s3Service.objectExists(playbackKey)) {
+			ensureMovPlaybackDerivative(document);
+		}
+		if (!s3Service.objectExists(playbackKey)) {
+			if (!VideoPlaybacks.isFfmpegAvailable()) {
+				throw new IllegalStateException(
+					"MOV playback requires ffmpeg on the server (apt install ffmpeg). Original can still be downloaded.");
+			}
+			throw new IllegalStateException(
+				"Could not convert this MOV for browser playback. Try Download, or open in Safari.");
+		}
+		return s3Service.getObjectStream(playbackKey);
 	}
 
 	public String getPlaybackContentType(Document document) {
@@ -813,45 +825,57 @@ public class PhotoService {
 	}
 
 	private void ensureMovPlaybackDerivative(Document document) {
-		if (document == null || !VideoPlaybacks.isMovFileName(document.getFileName())) {
+		if (document == null || document.getId() == null || !VideoPlaybacks.isMovFileName(document.getFileName())) {
 			return;
 		}
-		String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
-		if (s3Service.objectExists(playbackKey)) {
-			return;
-		}
-		if (!VideoPlaybacks.isFfmpegAvailable()) {
-			LOGGER.info("ffmpeg not available; serving original MOV for {}", document.getId());
-			return;
-		}
-		Path tempDir = null;
-		try {
-			tempDir = Files.createTempDirectory("mov-playback-");
-			Path input = tempDir.resolve("source.mov");
-			Path output = tempDir.resolve("playback.mp4");
-			Files.write(input, s3Service.getObjectAsBytes(document.getFilePath()));
-			if (!VideoPlaybacks.remuxToMp4(input, output)) {
-				LOGGER.warn("Failed to remux MOV to MP4 for playback {}", document.getId());
-				return;
-			}
-			s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
-			LOGGER.info("Cached MOV playback MP4 for {}", document.getId());
-		} catch (Exception e) {
-			LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
-		} finally {
-			if (tempDir != null) {
+		Object lock = movPlaybackLocks.computeIfAbsent(document.getId(), id -> new Object());
+		synchronized (lock) {
+			try {
+				String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
+				if (s3Service.objectExists(playbackKey)) {
+					return;
+				}
+				if (!VideoPlaybacks.isFfmpegAvailable()) {
+					LOGGER.warn("ffmpeg not available; cannot convert MOV {} for browser playback", document.getId());
+					return;
+				}
+				Path tempDir = null;
 				try {
-					Files.walk(tempDir).sorted(Comparator.reverseOrder()).forEach(path -> {
-						try {
-							Files.deleteIfExists(path);
-						} catch (Exception ignored) {
-							// best-effort cleanup
-						}
-					});
+					tempDir = Files.createTempDirectory("mov-playback-");
+					Path input = tempDir.resolve("source.mov");
+					Path output = tempDir.resolve("playback.mp4");
+					Files.write(input, s3Service.getObjectAsBytes(document.getFilePath()));
+					if (!VideoPlaybacks.encodeBrowserMp4(input, output)) {
+						LOGGER.warn("Failed to encode MOV to H.264 MP4 for playback {}", document.getId());
+						return;
+					}
+					s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
+					LOGGER.info("Cached MOV H.264 playback MP4 for {}", document.getId());
+				} catch (Exception e) {
+					LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
+				} finally {
+					cleanupTempDir(tempDir);
+				}
+			} finally {
+				movPlaybackLocks.remove(document.getId(), lock);
+			}
+		}
+	}
+
+	private static void cleanupTempDir(Path tempDir) {
+		if (tempDir == null) {
+			return;
+		}
+		try {
+			Files.walk(tempDir).sorted(Comparator.reverseOrder()).forEach(path -> {
+				try {
+					Files.deleteIfExists(path);
 				} catch (Exception ignored) {
 					// best-effort cleanup
 				}
-			}
+			});
+		} catch (Exception ignored) {
+			// best-effort cleanup
 		}
 	}
 

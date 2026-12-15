@@ -10,9 +10,9 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Browser-friendly video playback helpers. Chromium generally will not play
- * {@code video/quicktime} (.mov); remuxing to MP4 (or labelling H.264 MOV as
- * {@code video/mp4}) fixes most cases.
+ * Browser-friendly video playback helpers. Chromium will not play many iPhone
+ * {@code .mov} files (HEVC / {@code video/quicktime}). Convert to H.264 MP4 for
+ * reliable HTML5 playback.
  */
 public final class VideoPlaybacks {
 
@@ -20,7 +20,7 @@ public final class VideoPlaybacks {
 	public static final String PLAYBACK_CONTENT_TYPE = "video/mp4";
 
 	private static final Logger LOGGER = LogManager.getLogger(VideoPlaybacks.class);
-	private static final long FFMPEG_TIMEOUT_SECONDS = 120;
+	private static final long FFMPEG_TIMEOUT_SECONDS = 600;
 
 	private VideoPlaybacks() {
 	}
@@ -56,44 +56,32 @@ public final class VideoPlaybacks {
 	}
 
 	/**
-	 * Remuxes {@code input} into an MP4 at {@code output} (stream copy first, then
-	 * H.264/AAC re-encode if copy fails). Returns true on success.
+	 * Encodes {@code input} to an H.264/AAC MP4 at {@code output} for browser
+	 * playback. Stream-copy is intentionally not used — HEVC-in-MP4 still fails in
+	 * Chromium.
 	 */
-	public static boolean remuxToMp4(Path input, Path output) throws IOException, InterruptedException {
+	public static boolean encodeBrowserMp4(Path input, Path output) throws IOException, InterruptedException {
 		if (input == null || output == null || !Files.isRegularFile(input)) {
 			return false;
 		}
 		Files.createDirectories(output.getParent() != null ? output.getParent() : Path.of("."));
-		if (runFfmpeg(input, output, true)) {
-			return true;
-		}
-		LOGGER.info("ffmpeg stream-copy remux failed for {}; trying re-encode", input.getFileName());
-		return runFfmpeg(input, output, false);
-	}
-
-	private static boolean runFfmpeg(Path input, Path output, boolean copyStreams)
-		throws IOException, InterruptedException {
 		Files.deleteIfExists(output);
-		ProcessBuilder builder;
-		if (copyStreams) {
-			builder = new ProcessBuilder("ffmpeg", "-y", "-i", input.toAbsolutePath().toString(), "-c", "copy",
-				"-movflags", "+faststart", output.toAbsolutePath().toString());
-		} else {
-			builder = new ProcessBuilder("ffmpeg", "-y", "-i", input.toAbsolutePath().toString(), "-c:v", "libx264",
-				"-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", output.toAbsolutePath().toString());
-		}
+
+		ProcessBuilder builder = new ProcessBuilder("ffmpeg", "-y", "-i", input.toAbsolutePath().toString(), "-map",
+			"0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+			"-c:a", "aac", "-ac", "2", "-movflags", "+faststart", output.toAbsolutePath().toString());
 		builder.redirectErrorStream(true);
 		Process process = builder.start();
-		// Drain stdout so the process cannot block on a full pipe.
 		process.getInputStream().transferTo(java.io.OutputStream.nullOutputStream());
 		boolean finished = process.waitFor(FFMPEG_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 		if (!finished) {
 			process.destroyForcibly();
-			LOGGER.warn("ffmpeg timed out remuxing {}", input.getFileName());
+			LOGGER.warn("ffmpeg timed out encoding {}", input.getFileName());
 			Files.deleteIfExists(output);
 			return false;
 		}
 		if (process.exitValue() != 0 || !Files.isRegularFile(output) || Files.size(output) == 0) {
+			LOGGER.warn("ffmpeg failed encoding {} (exit={})", input.getFileName(), process.exitValue());
 			Files.deleteIfExists(output);
 			return false;
 		}
