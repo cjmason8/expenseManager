@@ -21,6 +21,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import au.com.mason.expensemanager.domain.Document;
@@ -195,10 +196,12 @@ public class PhotosController {
 	}
 
 	/**
-	 * Browser playback stream. MOV is converted to H.264 MP4 when needed.
+	 * Browser playback stream. MOV is converted to H.264 MP4 when needed. Must
+	 * return {@link StreamingResponseBody} concretely — {@code ResponseEntity<?>}
+	 * breaks message conversion for {@code video/mp4}.
 	 */
 	@GetMapping(value = "/photos/{id}/playback")
-	ResponseEntity<?> playback(@PathVariable UUID id) throws Exception {
+	ResponseEntity<StreamingResponseBody> playback(@PathVariable UUID id) throws Exception {
 		LOGGER.info("entering PhotosController playback - " + id);
 		Document document = photoService.requirePhotosMedia(id);
 		try {
@@ -206,8 +209,7 @@ public class PhotosController {
 			return streamMedia(document, stream, photoService.getPlaybackContentType(document), id, "playback");
 		} catch (IllegalStateException e) {
 			LOGGER.warn("playback unavailable for {}: {}", id, e.getMessage());
-			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).contentType(MediaType.TEXT_PLAIN)
-				.body(e.getMessage());
+			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage(), e);
 		}
 	}
 
