@@ -740,9 +740,6 @@ public class PhotoService {
 		}
 		if (VideoPlaybacks.isMovFileName(document.getFileName())) {
 			deleteObjectIfPresent(VideoPlaybacks.playbackKey(document.getFilePath()));
-			for (String legacySuffix : VideoPlaybacks.LEGACY_PLAYBACK_SUFFIXES) {
-				deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), legacySuffix));
-			}
 		}
 	}
 
@@ -833,7 +830,6 @@ public class PhotoService {
 		synchronized (lock) {
 			try {
 				String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
-				// Current suffix (_playback_d) is only written after an audio check.
 				if (s3Service.objectExists(playbackKey)) {
 					return;
 				}
@@ -851,15 +847,8 @@ public class PhotoService {
 						LOGGER.warn("Failed to encode MOV to H.264 MP4 for playback {}", document.getId());
 						return;
 					}
-					if (!VideoPlaybacks.fileHasAudio(output)) {
-						LOGGER.warn("Refusing to cache silent playback MP4 for {}", document.getId());
-						return;
-					}
 					s3Service.putObject(playbackKey, Files.readAllBytes(output), VideoPlaybacks.PLAYBACK_CONTENT_TYPE);
-					for (String legacySuffix : VideoPlaybacks.LEGACY_PLAYBACK_SUFFIXES) {
-						deleteObjectIfPresent(legacyMovPlaybackKey(document.getFilePath(), legacySuffix));
-					}
-					LOGGER.info("Cached MOV H.264/AAC playback MP4 for {}", document.getId());
+					LOGGER.info("Cached MOV H.264 playback MP4 for {}", document.getId());
 				} catch (Exception e) {
 					LOGGER.warn("Failed to create MOV playback derivative for " + document.getId(), e);
 				} finally {
@@ -886,15 +875,6 @@ public class PhotoService {
 		} catch (Exception ignored) {
 			// best-effort cleanup
 		}
-	}
-
-	private static String legacyMovPlaybackKey(String originalObjectKey, String suffix) {
-		String key = S3Keys.normalize(originalObjectKey);
-		int slash = key.lastIndexOf('/');
-		if (slash < 0) {
-			return key + suffix;
-		}
-		return key.substring(0, slash + 1) + key.substring(slash + 1) + suffix;
 	}
 
 	public Document requirePhotosMedia(UUID id) throws Exception {

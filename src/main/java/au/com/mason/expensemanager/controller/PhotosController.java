@@ -219,13 +219,7 @@ public class PhotosController {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.parseMediaType(contentType));
-		// Playback derivatives change when reconverted; avoid sticky browser/proxy
-		// caches.
-		if ("playback".equals(label)) {
-			headers.setCacheControl("no-store");
-		} else {
-			headers.setCacheControl("private, max-age=3600");
-		}
+		headers.setCacheControl("private, max-age=3600");
 		headers.set(HttpHeaders.CONTENT_DISPOSITION,
 			"inline; filename=\"" + sanitizeFileName(document.getFileName()) + "\"");
 		if (contentLength >= 0) {
