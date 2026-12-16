@@ -27,6 +27,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 import au.com.mason.expensemanager.domain.Document;
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoBulkDeleteDto;
+import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
@@ -76,6 +77,15 @@ public class PhotosController {
 			+ (request == null || request.getRelativePaths() == null ? 0 : request.getRelativePaths().size()));
 		PhotoUploadJobDto job = photoService.createUploadJob(request);
 		LOGGER.info("leaving PhotosController createUploadJob - " + job.getId());
+		return job;
+	}
+
+	@PostMapping(value = "/photos/jobs/from-google-share", produces = "application/json", consumes = "application/json")
+	PhotoUploadJobDto importFromGoogleShare(@RequestBody PhotoGoogleShareImportDto request) throws Exception {
+		LOGGER.info("entering PhotosController importFromGoogleShare - folder="
+			+ (request == null ? null : request.getFolderName()));
+		PhotoUploadJobDto job = photoService.importFromGoogleShare(request);
+		LOGGER.info("leaving PhotosController importFromGoogleShare - " + job.getId());
 		return job;
 	}
 

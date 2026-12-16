@@ -38,11 +38,13 @@ import au.com.mason.expensemanager.domain.PhotoUploadJobFile;
 import au.com.mason.expensemanager.domain.PhotoUploadJobFileStatus;
 import au.com.mason.expensemanager.domain.PhotoUploadJobStatus;
 import au.com.mason.expensemanager.dto.DocumentDto;
+import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
 import au.com.mason.expensemanager.dto.SearchParamsDto;
 import au.com.mason.expensemanager.mapper.DocumentMapper;
+import au.com.mason.expensemanager.util.GooglePhotosShareClient;
 import au.com.mason.expensemanager.util.ImageCaptureDates;
 import au.com.mason.expensemanager.util.ImageOrientations;
 import au.com.mason.expensemanager.util.ImageThumbnails;
@@ -83,6 +85,11 @@ public class PhotoService {
 		thread.setDaemon(true);
 		return thread;
 	});
+	private final ExecutorService googleImportExecutor = Executors.newFixedThreadPool(2, runnable -> {
+		Thread thread = new Thread(runnable, "photo-google-import");
+		thread.setDaemon(true);
+		return thread;
+	});
 	/**
 	 * Serialize MOV→MP4 conversion per document so concurrent opens share one
 	 * encode.
@@ -103,6 +110,7 @@ public class PhotoService {
 	@PreDestroy
 	void shutdownThumbnailExecutor() {
 		thumbnailExecutor.shutdownNow();
+		googleImportExecutor.shutdownNow();
 	}
 
 	public PhotoSearchResultsDto search(SearchParamsDto searchParamsDto) throws Exception {
@@ -461,6 +469,121 @@ public class PhotoService {
 	}
 
 	/**
+	 * Lists a link-shared Google Photos album, creates a normal upload job under
+	 * {@code folderName}, then downloads photos/videos on a background worker.
+	 */
+	public PhotoUploadJobDto importFromGoogleShare(PhotoGoogleShareImportDto request) throws Exception {
+		if (request == null || StringUtils.isBlank(request.getShareUrl())) {
+			throw new IllegalArgumentException("Google Photos share URL is required");
+		}
+		String folderName = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
+		ensurePhotosRoot();
+
+		GooglePhotosShareClient.ShareAlbum album = GooglePhotosShareClient.listAlbum(request.getShareUrl());
+		List<GooglePhotosShareClient.MediaProbe> probes = new ArrayList<>();
+		Set<String> usedFileNames = new HashSet<>();
+		for (GooglePhotosShareClient.ShareItem item : album.items()) {
+			GooglePhotosShareClient.MediaProbe probe = GooglePhotosShareClient.probe(item);
+			String uniqueName = uniqueFileName(probe.fileName(), usedFileNames);
+			usedFileNames.add(uniqueName.toLowerCase(Locale.ROOT));
+			if (!uniqueName.equals(probe.fileName())) {
+				probe = new GooglePhotosShareClient.MediaProbe(uniqueName, probe.contentType(), probe.video(),
+					probe.downloadUrl());
+			}
+			probes.add(probe);
+		}
+		if (probes.isEmpty()) {
+			throw new IllegalArgumentException("No photos or videos found in the shared Google Photos album");
+		}
+
+		Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, folderName);
+		List<String> relativePaths = probes.stream().map(probe -> folderName + "/" + probe.fileName()).toList();
+
+		PhotoUploadJobCreateDto create = new PhotoUploadJobCreateDto();
+		create.setRelativePaths(relativePaths);
+		create.setMetaDataChunk(request.getMetaDataChunk());
+		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
+		if (existingAlbum != null && existingAlbum.isFolder()) {
+			create.setTargetFolderName(folderName);
+		}
+
+		PhotoUploadJobDto jobDto = createUploadJob(create);
+		UUID jobId = jobDto.getId();
+		Map<String, GooglePhotosShareClient.MediaProbe> probesByPath = new LinkedHashMap<>();
+		for (int i = 0; i < relativePaths.size(); i++) {
+			probesByPath.put(relativePaths.get(i), probes.get(i));
+		}
+
+		googleImportExecutor.execute(() -> runGoogleShareImport(jobId, probesByPath));
+		LOGGER.info("Started Google Photos import job {} folder={} items={}", jobId, folderName, probes.size());
+		return getUploadJob(jobId);
+	}
+
+	private void runGoogleShareImport(UUID jobId, Map<String, GooglePhotosShareClient.MediaProbe> probesByPath) {
+		try {
+			PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+				return;
+			}
+			Map<String, Object> uploadMeta = parseMetaDataChunk(job.getMetaDataChunk());
+			boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
+			boolean hasFolderPaths = true;
+
+			for (Map.Entry<String, GooglePhotosShareClient.MediaProbe> entry : probesByPath.entrySet()) {
+				job = photoUploadJobDao.getById(jobId);
+				if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+					LOGGER.info("Stopping Google Photos import for job {} (status={})", jobId,
+						job == null ? "missing" : job.getStatus());
+					return;
+				}
+				String relativePath = entry.getKey();
+				PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+				if (jobFile == null || jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+					continue;
+				}
+				try {
+					GooglePhotosShareClient.DownloadedMedia media = GooglePhotosShareClient.download(entry.getValue());
+					commitJobMedia(jobFile, relativePath, media.fileName(), media.bytes(), media.contentType(),
+						uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
+					markJobFileUploaded(job, jobFile);
+				} catch (Exception e) {
+					LOGGER.warn("Failed Google Photos import file {} for job {}", relativePath, jobId, e);
+					markJobFileFailed(job, jobFile, e.getMessage());
+				}
+				refreshJobCompletion(job);
+				photoUploadJobDao.update(job);
+				refreshAlbumFolderDates(job.getFolderName());
+			}
+			job = photoUploadJobDao.getById(jobId);
+			if (job != null) {
+				refreshJobCompletion(job);
+				photoUploadJobDao.update(job);
+				refreshAlbumFolderDates(job.getFolderName());
+			}
+		} catch (Exception e) {
+			LOGGER.warn("Google Photos import worker failed for job " + jobId, e);
+		}
+	}
+
+	private static String uniqueFileName(String fileName, Set<String> usedLowerCase) {
+		String sanitized = GooglePhotosShareClient.sanitizeFileName(fileName);
+		String lower = sanitized.toLowerCase(Locale.ROOT);
+		if (!usedLowerCase.contains(lower)) {
+			return sanitized;
+		}
+		int dot = sanitized.lastIndexOf('.');
+		String stem = dot > 0 ? sanitized.substring(0, dot) : sanitized;
+		String ext = dot > 0 ? sanitized.substring(dot) : "";
+		for (int i = 2; i < 10_000; i++) {
+			String candidate = stem + "-" + i + ext;
+			if (!usedLowerCase.contains(candidate.toLowerCase(Locale.ROOT))) {
+				return candidate;
+			}
+		}
+		return stem + "-" + UUID.randomUUID() + ext;
+	}
+
+	/**
 	 * Accepts a batch of files for an existing job. Each file is committed
 	 * independently so a client disconnect does not roll back earlier saves.
 	 * Thumbnails are queued asynchronously after the original is durable.
@@ -499,50 +622,12 @@ public class PhotoService {
 
 			try {
 				validateMedia(file);
-				ensureIntermediateFolders(relativePath);
-				String parentFolderPath = resolveParentFolderPath(relativePath);
 				String originalFileName = file.getOriginalFilename();
 				if (StringUtils.isBlank(originalFileName)) {
 					originalFileName = jobFile.getFileName();
 				}
-
-				Document existing = findExistingMedia(parentFolderPath, originalFileName);
-				byte[] bytes = null;
-				String contentType = file.getContentType();
-				String fileName = originalFileName;
-
-				if (existing == null) {
-					bytes = file.getBytes();
-					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
-						ImageOrientations.NormalizedImage normalized = ImageOrientations.normalize(bytes, contentType);
-						bytes = normalized.bytes();
-						contentType = normalized.contentType();
-						if (normalized.changed() && fileName != null
-							&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpg")
-							&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpeg")) {
-							int dot = fileName.lastIndexOf('.');
-							fileName = (dot > 0 ? fileName.substring(0, dot) : fileName) + ".jpg";
-						}
-					}
-					if (!Objects.equals(originalFileName, fileName)) {
-						existing = findExistingMedia(parentFolderPath, fileName);
-					}
-				}
-
-				if (existing == null) {
-					Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes,
-						applyFolderFromToPhotos);
-					Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
-						fileMeta);
-					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
-						queueThumbnail(saved, bytes);
-					}
-					queueVideoThumbnail(saved);
-					queueMovPlayback(saved);
-				} else {
-					mergeStaticUploadMeta(existing, uploadMeta);
-				}
-
+				commitJobMedia(jobFile, relativePath, originalFileName, file.getBytes(), file.getContentType(),
+					uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
 				markJobFileUploaded(job, jobFile);
 			} catch (Exception e) {
 				LOGGER.warn("Failed to upload job file {} for job {}", relativePath, jobId, e);
@@ -554,6 +639,54 @@ public class PhotoService {
 		photoUploadJobDao.update(job);
 		refreshAlbumFolderDates(job.getFolderName());
 		return toJobDto(job, true);
+	}
+
+	private void commitJobMedia(PhotoUploadJobFile jobFile, String relativePath, String originalFileName,
+		byte[] sourceBytes, String sourceContentType, Map<String, Object> uploadMeta, boolean hasFolderPaths,
+		boolean applyFolderFromToPhotos) throws Exception {
+		ensureIntermediateFolders(relativePath);
+		String parentFolderPath = resolveParentFolderPath(relativePath);
+		Document existing = findExistingMedia(parentFolderPath, originalFileName);
+		byte[] bytes = sourceBytes;
+		String contentType = sourceContentType;
+		String fileName = originalFileName;
+
+		if (existing == null) {
+			if (bytes == null || bytes.length == 0) {
+				throw new IllegalArgumentException("Empty media bytes for " + relativePath);
+			}
+			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+				ImageOrientations.NormalizedImage normalized = ImageOrientations.normalize(bytes, contentType);
+				bytes = normalized.bytes();
+				contentType = normalized.contentType();
+				if (normalized.changed() && fileName != null && !fileName.toLowerCase(Locale.ROOT).endsWith(".jpg")
+					&& !fileName.toLowerCase(Locale.ROOT).endsWith(".jpeg")) {
+					int dot = fileName.lastIndexOf('.');
+					fileName = (dot > 0 ? fileName.substring(0, dot) : fileName) + ".jpg";
+				}
+			}
+			if (!Objects.equals(originalFileName, fileName)) {
+				existing = findExistingMedia(parentFolderPath, fileName);
+			}
+		}
+
+		if (existing == null) {
+			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes, applyFolderFromToPhotos);
+			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
+				fileMeta);
+			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
+				queueThumbnail(saved, bytes);
+			}
+			queueVideoThumbnail(saved);
+			queueMovPlayback(saved);
+		} else {
+			mergeStaticUploadMeta(existing, uploadMeta);
+		}
+
+		if (jobFile != null && StringUtils.isNotBlank(fileName) && !fileName.equals(jobFile.getFileName())) {
+			jobFile.setFileName(fileName);
+			photoUploadJobFileDao.update(jobFile);
+		}
 	}
 
 	public PhotoUploadJobDto getUploadJob(UUID jobId) {
