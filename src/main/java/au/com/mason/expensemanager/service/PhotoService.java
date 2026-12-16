@@ -163,7 +163,9 @@ public class PhotoService {
 			Comparator.comparing((Document document) -> resultSortDate(document, albumDates), Comparator.reverseOrder())
 				.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
 
-		List<Document> top = candidates.stream().limit(DEFAULT_RESULTS_LIMIT).toList();
+		// Always surface albums uploaded in the last fortnight, even when their
+		// photos have old EXIF dates that would otherwise bury them.
+		List<Document> top = selectDefaultResults(candidates);
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
 		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
 			.map(this::toDto).toList();
@@ -173,10 +175,43 @@ public class PhotoService {
 			new ArrayList<>(videoDtos));
 	}
 
+	private List<Document> selectDefaultResults(List<Document> sortedCandidates) {
+		LocalDate recentCutoff = LocalDate.now().minusDays(14);
+		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
+		List<Document> selected = new ArrayList<>();
+
+		for (Document document : sortedCandidates) {
+			if (document == null || document.getId() == null || !document.isFolder()) {
+				continue;
+			}
+			if (document.getCreated() == null || document.getCreated().toLocalDate().isBefore(recentCutoff)) {
+				continue;
+			}
+			if (seen.add(document.getId())) {
+				selected.add(document);
+			}
+		}
+		for (Document document : sortedCandidates) {
+			if (document == null || document.getId() == null) {
+				continue;
+			}
+			if (seen.add(document.getId())) {
+				selected.add(document);
+			}
+			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
+				break;
+			}
+		}
+		if (selected.size() > DEFAULT_RESULTS_LIMIT) {
+			return selected.subList(0, DEFAULT_RESULTS_LIMIT);
+		}
+		return selected;
+	}
+
 	/**
-	 * Prefer explicit album end/start dates. When those are missing (common for
-	 * fresh uploads), use the later of upload {@code created} and dates from
-	 * contained media so new albums still appear at the top of default results.
+	 * Prefer explicit album end/start dates, then capture dates from contained
+	 * media, then upload {@code created}. Do not prefer {@code created} over media
+	 * dates — migrated libraries often share a recent created timestamp.
 	 */
 	private LocalDate resultSortDate(Document document, Map<String, AlbumDateRange> albumDates) {
 		Map<String, Object> metaData = document.getMetaData();
@@ -188,28 +223,19 @@ public class PhotoService {
 		if (dateFrom.isPresent()) {
 			return dateFrom.get();
 		}
-		LocalDate best = null;
-		if (document.getCreated() != null) {
-			best = document.getCreated().toLocalDate();
-		}
 		if (document.isFolder() && albumDates != null) {
 			AlbumDateRange covered = albumDates.get(folderFullPath(document));
-			if (covered != null) {
-				best = laterDate(best, covered.to());
-				best = laterDate(best, covered.from());
+			if (covered != null && covered.to() != null) {
+				return covered.to();
+			}
+			if (covered != null && covered.from() != null) {
+				return covered.from();
 			}
 		}
-		return best != null ? best : LocalDate.MIN;
-	}
-
-	private static LocalDate laterDate(LocalDate a, LocalDate b) {
-		if (a == null) {
-			return b;
+		if (document.getCreated() != null) {
+			return document.getCreated().toLocalDate();
 		}
-		if (b == null) {
-			return a;
-		}
-		return a.isAfter(b) ? a : b;
+		return LocalDate.MIN;
 	}
 
 	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk)
@@ -1249,19 +1275,12 @@ public class PhotoService {
 		if (PhotoDateMetadata.overlaps(document.getMetaData(), searchFrom, searchTo)) {
 			return true;
 		}
-		if (!document.isFolder()) {
-			return false;
-		}
-		if (albumDates != null) {
+		// Folders without their own dates still match when contained media dates
+		// overlap. Never use document.created here — migrated albums share a recent
+		// created timestamp and would match every modern date search.
+		if (document.isFolder() && albumDates != null) {
 			AlbumDateRange covered = albumDates.get(folderFullPath(document));
-			if (covered != null && rangeOverlaps(covered.from(), covered.to(), searchFrom, searchTo)) {
-				return true;
-			}
-		}
-		// Fresh uploads often have no album dates yet — still match on upload day.
-		if (document.getCreated() != null) {
-			LocalDate created = document.getCreated().toLocalDate();
-			return rangeOverlaps(created, created, searchFrom, searchTo);
+			return covered != null && rangeOverlaps(covered.from(), covered.to(), searchFrom, searchTo);
 		}
 		return false;
 	}
