@@ -377,6 +377,19 @@ public class PhotoService {
 	 * marked UPLOADED so resume/skip is accurate without the browser staying
 	 * online.
 	 */
+	/**
+	 * Top-level album folders under the photos root (for upload destination
+	 * picker).
+	 */
+	public List<DocumentDto> listAlbumFolders() {
+		ensurePhotosRoot();
+		ensureMissingTopLevelAlbumFolders();
+		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
+		documentService.hydrateDocuments(rootItems);
+		return rootItems.stream().filter(Document::isFolder).map(this::toDto)
+			.sorted(Comparator.comparing(DocumentDto::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
+	}
+
 	public PhotoUploadJobDto createUploadJob(PhotoUploadJobCreateDto request) throws Exception {
 		if (request == null || request.getRelativePaths() == null || request.getRelativePaths().isEmpty()) {
 			throw new IllegalArgumentException("At least one relative path is required");
@@ -390,8 +403,23 @@ public class PhotoService {
 			throw new IllegalArgumentException("At least one relative path is required");
 		}
 
+		String targetFolderName = StringUtils.trimToNull(request.getTargetFolderName());
+		if (targetFolderName != null) {
+			if (targetFolderName.contains("/") || targetFolderName.contains("\\")) {
+				throw new IllegalArgumentException("targetFolderName must be a top-level album name");
+			}
+			Document target = documentDao.getFolder(PHOTOS_ROOT, targetFolderName);
+			if (target == null || !target.isFolder()) {
+				throw new IllegalArgumentException("Album folder not found: " + targetFolderName);
+			}
+			paths = remapPathsIntoFolder(paths, targetFolderName);
+		}
+
 		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
 		String folderName = deriveJobFolderName(paths);
+		if (folderName == null && targetFolderName != null) {
+			folderName = targetFolderName;
+		}
 		ensureJobFolders(paths, uploadMeta);
 
 		PhotoUploadJob job = new PhotoUploadJob();
@@ -647,6 +675,52 @@ public class PhotoService {
 			// so a re-upload with tags still becomes searchable.
 			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
 		}
+	}
+
+	/**
+	 * Places every path under {@code targetFolder}. When all paths share a common
+	 * top-level directory (folder upload), that segment is stripped so
+	 * {@code Photos-1-001/a.jpg} → {@code Spike/a.jpg}.
+	 */
+	static List<String> remapPathsIntoFolder(List<String> relativePaths, String targetFolder) {
+		String target = targetFolder.trim();
+		String sharedTop = commonTopLevelFolder(relativePaths);
+		List<String> remapped = new ArrayList<>();
+		for (String relativePath : relativePaths) {
+			if (StringUtils.isBlank(relativePath)) {
+				continue;
+			}
+			String normalized = relativePath.replace('\\', '/').replaceAll("^/+", "");
+			if (normalized.equals(target) || normalized.startsWith(target + "/")) {
+				remapped.add(normalized);
+				continue;
+			}
+			String rest = normalized;
+			if (sharedTop != null && normalized.startsWith(sharedTop + "/")) {
+				rest = normalized.substring(sharedTop.length() + 1);
+			}
+			if (StringUtils.isBlank(rest)) {
+				continue;
+			}
+			remapped.add(target + "/" + rest);
+		}
+		return remapped.stream().distinct().toList();
+	}
+
+	private static String commonTopLevelFolder(List<String> relativePaths) {
+		String shared = null;
+		for (String relativePath : relativePaths) {
+			String top = topLevelFolder(relativePath);
+			if (top == null) {
+				return null;
+			}
+			if (shared == null) {
+				shared = top;
+			} else if (!shared.equals(top)) {
+				return null;
+			}
+		}
+		return shared;
 	}
 
 	private static String deriveJobFolderName(List<String> relativePaths) {

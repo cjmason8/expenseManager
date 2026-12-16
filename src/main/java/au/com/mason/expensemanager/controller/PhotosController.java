@@ -118,6 +118,14 @@ public class PhotosController {
 		return job;
 	}
 
+	@GetMapping(value = "/photos/albums", produces = "application/json")
+	List<DocumentDto> listAlbumFolders() throws Exception {
+		LOGGER.info("entering PhotosController listAlbumFolders");
+		List<DocumentDto> albums = photoService.listAlbumFolders();
+		LOGGER.info("leaving PhotosController listAlbumFolders - count=" + albums.size());
+		return albums;
+	}
+
 	@PostMapping(value = "/photos/directories", produces = "application/json", consumes = "application/json")
 	DocumentDto createDirectory(@RequestBody DocumentDto directory) throws Exception {
 		LOGGER.info("entering PhotosController createDirectory - " + directory.getFileName());
