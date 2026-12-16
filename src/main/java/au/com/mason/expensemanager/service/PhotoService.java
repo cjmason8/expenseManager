@@ -6,6 +6,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -118,8 +119,9 @@ public class PhotoService {
 
 		List<Document> candidates = documentDao.findUnderFolderPath(PHOTOS_ROOT);
 		documentService.hydrateDocuments(candidates);
+		Map<String, AlbumDateRange> albumDates = albumDateCoverage(candidates);
 
-		List<Document> matched = filterMatches(candidates, searchParamsDto, searchFrom, searchTo);
+		List<Document> matched = filterMatches(candidates, searchParamsDto, searchFrom, searchTo, albumDates);
 		List<Document> matchedFolders = matched.stream().filter(Document::isFolder).toList();
 		List<String> matchedFolderPaths = matchedFolders.stream().map(PhotoService::folderFullPath).toList();
 
@@ -140,12 +142,15 @@ public class PhotoService {
 	/**
 	 * Default results: top-level folders and loose root media under the photos
 	 * root, ordered by album/capture date descending ({@code dateTo}, then
-	 * {@code dateFrom}, then {@code created}), capped at
-	 * {@link #DEFAULT_RESULTS_LIMIT}.
+	 * {@code dateFrom}, then dates from contained media, then {@code created}),
+	 * capped at {@link #DEFAULT_RESULTS_LIMIT}.
 	 */
 	private PhotoSearchResultsDto defaultResultsByDate() {
 		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
 		documentService.hydrateDocuments(rootItems);
+		List<Document> allUnder = documentDao.findUnderFolderPath(PHOTOS_ROOT);
+		documentService.hydrateDocuments(allUnder);
+		Map<String, AlbumDateRange> albumDates = albumDateCoverage(allUnder);
 
 		List<Document> candidates = new ArrayList<>();
 		for (Document document : rootItems) {
@@ -154,8 +159,9 @@ public class PhotoService {
 			}
 		}
 
-		candidates.sort(Comparator.comparing(this::resultSortDate, Comparator.reverseOrder())
-			.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
+		candidates.sort(
+			Comparator.comparing((Document document) -> resultSortDate(document, albumDates), Comparator.reverseOrder())
+				.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
 
 		List<Document> top = candidates.stream().limit(DEFAULT_RESULTS_LIMIT).toList();
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
@@ -168,9 +174,11 @@ public class PhotoService {
 	}
 
 	/**
-	 * Prefer album end date, then start, then upload created; undated sorts last.
+	 * Prefer explicit album end/start dates. When those are missing (common for
+	 * fresh uploads), use the later of upload {@code created} and dates from
+	 * contained media so new albums still appear at the top of default results.
 	 */
-	private LocalDate resultSortDate(Document document) {
+	private LocalDate resultSortDate(Document document, Map<String, AlbumDateRange> albumDates) {
 		Map<String, Object> metaData = document.getMetaData();
 		Optional<LocalDate> dateTo = PhotoDateMetadata.readDate(metaData, PhotoDateMetadata.DATE_TO_KEY);
 		if (dateTo.isPresent()) {
@@ -180,10 +188,28 @@ public class PhotoService {
 		if (dateFrom.isPresent()) {
 			return dateFrom.get();
 		}
+		LocalDate best = null;
 		if (document.getCreated() != null) {
-			return document.getCreated().toLocalDate();
+			best = document.getCreated().toLocalDate();
 		}
-		return LocalDate.MIN;
+		if (document.isFolder() && albumDates != null) {
+			AlbumDateRange covered = albumDates.get(folderFullPath(document));
+			if (covered != null) {
+				best = laterDate(best, covered.to());
+				best = laterDate(best, covered.from());
+			}
+		}
+		return best != null ? best : LocalDate.MIN;
+	}
+
+	private static LocalDate laterDate(LocalDate a, LocalDate b) {
+		if (a == null) {
+			return b;
+		}
+		if (b == null) {
+			return a;
+		}
+		return a.isAfter(b) ? a : b;
 	}
 
 	public List<DocumentDto> upload(List<MultipartFile> files, List<String> relativePaths, String metaDataChunk)
@@ -308,6 +334,7 @@ public class PhotoService {
 			jobFile.setFileName(fileNameFromRelativePath(relativePath));
 			Document existing = findExistingForRelativePath(relativePath);
 			if (existing != null) {
+				mergeStaticUploadMeta(existing, uploadMeta);
 				jobFile.setStatus(PhotoUploadJobFileStatus.UPLOADED);
 				uploaded++;
 			} else {
@@ -319,6 +346,7 @@ public class PhotoService {
 		job.setUploadedCount(uploaded);
 		refreshJobCompletion(job);
 		photoUploadJobDao.update(job);
+		refreshAlbumFolderDates(folderName);
 		LOGGER.info("Created photo upload job {} folder={} total={} alreadyUploaded={}", job.getId(), folderName,
 			paths.size(), uploaded);
 		return toJobDto(job, true);
@@ -402,6 +430,8 @@ public class PhotoService {
 						queueThumbnail(saved, bytes);
 					}
 					queueMovPlayback(saved);
+				} else {
+					mergeStaticUploadMeta(existing, uploadMeta);
 				}
 
 				markJobFileUploaded(job, jobFile);
@@ -413,6 +443,7 @@ public class PhotoService {
 
 		refreshJobCompletion(job);
 		photoUploadJobDao.update(job);
+		refreshAlbumFolderDates(job.getFolderName());
 		return toJobDto(job, true);
 	}
 
@@ -531,13 +562,12 @@ public class PhotoService {
 				topFolders.add(topFolder);
 			}
 		}
+		Map<String, Object> folderMeta = uploadMeta == null || uploadMeta.isEmpty() ? null : uploadMeta;
 		for (String topFolder : topFolders) {
-			Document existingFolder = documentDao.getFolder(PHOTOS_ROOT, topFolder);
-			if (existingFolder != null) {
-				continue;
-			}
-			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder,
-				uploadMeta == null || uploadMeta.isEmpty() ? null : uploadMeta);
+			// Always call create — existing folders merge upload metadata
+			// (person/place/name)
+			// so a re-upload with tags still becomes searchable.
+			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
 		}
 	}
 
@@ -579,17 +609,10 @@ public class PhotoService {
 				topFolders.add(topFolder);
 			}
 		}
+		Map<String, Object> folderMeta = buildFolderMeta(uploadMeta, files);
 		for (String topFolder : topFolders) {
-			Document existingFolder = documentDao.getFolder(PHOTOS_ROOT, topFolder);
-			if (existingFolder != null) {
-				continue;
-			}
-			Map<String, Object> folderMeta = buildFolderMeta(uploadMeta, files);
-			if (folderMeta != null && !folderMeta.isEmpty()) {
-				documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
-			} else {
-				documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, null);
-			}
+			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder,
+				folderMeta == null || folderMeta.isEmpty() ? null : folderMeta);
 		}
 	}
 
@@ -1110,16 +1133,60 @@ public class PhotoService {
 	}
 
 	/**
-	 * Loose photos get the upload form metadata. Folder uploads keep
-	 * place/name/people on the folder. When the user changes folder From/To, each
-	 * photo is stamped with that From day; otherwise each photo keeps its own EXIF
-	 * capture date when present.
+	 * Merges place/name/people (and other non-date upload fields) onto an existing
+	 * photo/folder document so re-uploads with tags become searchable.
+	 */
+	private void mergeStaticUploadMeta(Document document, Map<String, Object> uploadMeta) {
+		if (document == null || uploadMeta == null || uploadMeta.isEmpty()) {
+			return;
+		}
+		documentService.hydrateDocument(document);
+		Map<String, Object> merged = document.getMetaData() == null
+			? new LinkedHashMap<>()
+			: new LinkedHashMap<>(document.getMetaData());
+		boolean changed = false;
+		for (Map.Entry<String, Object> entry : uploadMeta.entrySet()) {
+			String key = entry.getKey();
+			if (PhotoDateMetadata.DATE_FROM_KEY.equals(key) || PhotoDateMetadata.DATE_TO_KEY.equals(key)) {
+				continue;
+			}
+			Object value = entry.getValue();
+			if (value == null) {
+				continue;
+			}
+			Object previous = merged.put(key, value);
+			if (!Objects.equals(previous, value)) {
+				changed = true;
+			}
+		}
+		if (!changed) {
+			return;
+		}
+		document.setMetaData(merged);
+		documentService.updateDocument(document);
+	}
+
+	/**
+	 * Photos get place/name/people (and other non-date form fields) from the
+	 * upload. Folder uploads also keep those on the folder. When the user changes
+	 * folder From/To, each photo is stamped with that From day; otherwise each
+	 * photo keeps its own EXIF capture date when present.
 	 */
 	private Map<String, Object> buildFileMeta(Map<String, Object> uploadMeta, boolean hasFolderPaths, byte[] bytes,
 		boolean applyFolderFromToPhotos) {
 		Map<String, Object> fileMeta = new LinkedHashMap<>();
-		if (!hasFolderPaths && uploadMeta != null && !uploadMeta.isEmpty()) {
-			fileMeta.putAll(uploadMeta);
+		if (uploadMeta != null && !uploadMeta.isEmpty()) {
+			if (!hasFolderPaths) {
+				fileMeta.putAll(uploadMeta);
+			} else {
+				for (Map.Entry<String, Object> entry : uploadMeta.entrySet()) {
+					String key = entry.getKey();
+					if (PhotoDateMetadata.DATE_FROM_KEY.equals(key) || PhotoDateMetadata.DATE_TO_KEY.equals(key)) {
+						continue;
+					}
+					fileMeta.put(key, entry.getValue());
+				}
+			}
 		}
 
 		if (hasFolderPaths && applyFolderFromToPhotos) {
@@ -1147,7 +1214,7 @@ public class PhotoService {
 	}
 
 	private List<Document> filterMatches(List<Document> candidates, SearchParamsDto searchParamsDto,
-		LocalDate searchFrom, LocalDate searchTo) {
+		LocalDate searchFrom, LocalDate searchTo, Map<String, AlbumDateRange> albumDates) {
 		String keywords = searchParamsDto.getKeyWords();
 		Map<String, Object> metaCriteria = parseMetaDataChunk(searchParamsDto.getMetaDataChunk());
 		if (metaCriteria != null) {
@@ -1166,7 +1233,7 @@ public class PhotoService {
 				&& !metadataMatches(document.getMetaData(), metaCriteria)) {
 				continue;
 			}
-			if (hasDateFilter && !PhotoDateMetadata.overlaps(document.getMetaData(), searchFrom, searchTo)) {
+			if (hasDateFilter && !documentMatchesDate(document, searchFrom, searchTo, albumDates)) {
 				continue;
 			}
 			if (hasTypeFilter && (document.isFolder() || !fileTypeMatches(document.getFileName(), fileTypes))) {
@@ -1175,6 +1242,146 @@ public class PhotoService {
 			matched.add(document);
 		}
 		return matched;
+	}
+
+	private boolean documentMatchesDate(Document document, LocalDate searchFrom, LocalDate searchTo,
+		Map<String, AlbumDateRange> albumDates) {
+		if (PhotoDateMetadata.overlaps(document.getMetaData(), searchFrom, searchTo)) {
+			return true;
+		}
+		if (!document.isFolder()) {
+			return false;
+		}
+		if (albumDates != null) {
+			AlbumDateRange covered = albumDates.get(folderFullPath(document));
+			if (covered != null && rangeOverlaps(covered.from(), covered.to(), searchFrom, searchTo)) {
+				return true;
+			}
+		}
+		// Fresh uploads often have no album dates yet — still match on upload day.
+		if (document.getCreated() != null) {
+			LocalDate created = document.getCreated().toLocalDate();
+			return rangeOverlaps(created, created, searchFrom, searchTo);
+		}
+		return false;
+	}
+
+	private static boolean rangeOverlaps(LocalDate itemFrom, LocalDate itemTo, LocalDate searchFrom,
+		LocalDate searchTo) {
+		if (itemFrom == null && itemTo == null) {
+			return false;
+		}
+		Map<String, Object> synthetic = new LinkedHashMap<>();
+		LocalDate from = itemFrom != null ? itemFrom : itemTo;
+		LocalDate to = itemTo != null ? itemTo : itemFrom;
+		synthetic.put(PhotoDateMetadata.DATE_FROM_KEY, from.toString());
+		synthetic.put(PhotoDateMetadata.DATE_TO_KEY, to.toString());
+		return PhotoDateMetadata.overlaps(synthetic, searchFrom, searchTo);
+	}
+
+	/**
+	 * Min/max capture dates of media under each album folder path (UI path). Used
+	 * so folders without their own dateFrom/dateTo still sort and match date search
+	 * based on the photos inside.
+	 */
+	private Map<String, AlbumDateRange> albumDateCoverage(List<Document> documents) {
+		Map<String, LocalDate> mins = new HashMap<>();
+		Map<String, LocalDate> maxs = new HashMap<>();
+		if (documents == null) {
+			return Map.of();
+		}
+		for (Document document : documents) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			Optional<LocalDate> from = PhotoDateMetadata.readDate(document.getMetaData(),
+				PhotoDateMetadata.DATE_FROM_KEY);
+			Optional<LocalDate> to = PhotoDateMetadata.readDate(document.getMetaData(), PhotoDateMetadata.DATE_TO_KEY);
+			if (from.isEmpty() && to.isEmpty()) {
+				continue;
+			}
+			LocalDate start = from.orElseGet(to::get);
+			LocalDate end = to.orElseGet(from::get);
+			if (end.isBefore(start)) {
+				LocalDate swap = start;
+				start = end;
+				end = swap;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || !isUnderPhotosRoot(parent) || PHOTOS_ROOT.equals(parent)) {
+				continue;
+			}
+			for (String ancestor : albumAncestors(parent)) {
+				LocalDate finalStart = start;
+				LocalDate finalEnd = end;
+				mins.merge(ancestor, finalStart, (a, b) -> a.isBefore(b) ? a : b);
+				maxs.merge(ancestor, finalEnd, (a, b) -> a.isAfter(b) ? a : b);
+			}
+		}
+		Map<String, AlbumDateRange> coverage = new HashMap<>();
+		for (String path : mins.keySet()) {
+			coverage.put(path, new AlbumDateRange(mins.get(path), maxs.get(path)));
+		}
+		return coverage;
+	}
+
+	/**
+	 * Album folder path and each parent down to (but not including) the photos
+	 * root.
+	 */
+	private static List<String> albumAncestors(String folderPath) {
+		List<String> ancestors = new ArrayList<>();
+		String current = S3Keys.toUiFolderPath(folderPath);
+		while (current != null && isUnderPhotosRoot(current) && !PHOTOS_ROOT.equals(current)) {
+			ancestors.add(current);
+			int slash = current.lastIndexOf('/');
+			if (slash <= 0) {
+				break;
+			}
+			current = current.substring(0, slash);
+		}
+		return ancestors;
+	}
+
+	/**
+	 * Persist min/max media dates onto the top-level album folder when the form did
+	 * not supply dates (so default/date search keep working after upload).
+	 */
+	private void refreshAlbumFolderDates(String topFolderName) {
+		if (StringUtils.isBlank(topFolderName) || "photos".equals(topFolderName)) {
+			return;
+		}
+		Document folder = documentDao.getFolder(PHOTOS_ROOT, topFolderName);
+		if (folder == null || !folder.isFolder()) {
+			return;
+		}
+		documentService.hydrateDocument(folder);
+		boolean formHasDates = PhotoDateMetadata.readDate(folder.getMetaData(), PhotoDateMetadata.DATE_FROM_KEY)
+			.isPresent() || PhotoDateMetadata.readDate(folder.getMetaData(), PhotoDateMetadata.DATE_TO_KEY).isPresent();
+		if (formHasDates) {
+			return;
+		}
+		List<Document> under = documentDao.findUnderFolderPath(folderFullPath(folder));
+		documentService.hydrateDocuments(under);
+		AlbumDateRange covered = albumDateCoverage(under).get(folderFullPath(folder));
+		if (covered == null || (covered.from() == null && covered.to() == null)) {
+			return;
+		}
+		Map<String, Object> meta = folder.getMetaData() == null
+			? new LinkedHashMap<>()
+			: new LinkedHashMap<>(folder.getMetaData());
+		if (covered.from() != null) {
+			meta.put(PhotoDateMetadata.DATE_FROM_KEY, covered.from().toString());
+		}
+		if (covered.to() != null) {
+			meta.put(PhotoDateMetadata.DATE_TO_KEY, covered.to().toString());
+		}
+		folder.setMetaData(meta);
+		documentService.updateDocument(folder);
+		LOGGER.info("Stamped album dates on folder {} from {} to {}", topFolderName, covered.from(), covered.to());
+	}
+
+	private record AlbumDateRange(LocalDate from, LocalDate to) {
 	}
 
 	private static Set<String> normalizeFileTypes(List<String> rawTypes) {
