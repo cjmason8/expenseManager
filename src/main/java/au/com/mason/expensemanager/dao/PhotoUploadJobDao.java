@@ -28,4 +28,16 @@ public class PhotoUploadJobDao extends BaseDao<PhotoUploadJob> {
 		List<PhotoUploadJob> results = query.getResultList();
 		return results.isEmpty() ? null : results.get(0);
 	}
+
+	public PhotoUploadJob findLatestByFolderName(String folderName) {
+		if (folderName == null || folderName.isBlank()) {
+			return null;
+		}
+		TypedQuery<PhotoUploadJob> query = entityManager.createQuery(
+			"FROM PhotoUploadJob j WHERE j.folderName = :folderName ORDER BY j.created DESC", PhotoUploadJob.class);
+		query.setParameter("folderName", folderName);
+		query.setMaxResults(1);
+		List<PhotoUploadJob> results = query.getResultList();
+		return results.isEmpty() ? null : results.get(0);
+	}
 }

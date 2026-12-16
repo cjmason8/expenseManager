@@ -117,6 +117,7 @@ public class PhotoService {
 			return defaultResultsByDate();
 		}
 
+		ensureMissingTopLevelAlbumFolders();
 		List<Document> candidates = documentDao.findUnderFolderPath(PHOTOS_ROOT);
 		documentService.hydrateDocuments(candidates);
 		Map<String, AlbumDateRange> albumDates = albumDateCoverage(candidates);
@@ -146,11 +147,13 @@ public class PhotoService {
 	 * capped at {@link #DEFAULT_RESULTS_LIMIT}.
 	 */
 	private PhotoSearchResultsDto defaultResultsByDate() {
+		ensureMissingTopLevelAlbumFolders();
 		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
 		documentService.hydrateDocuments(rootItems);
 		List<Document> allUnder = documentDao.findUnderFolderPath(PHOTOS_ROOT);
 		documentService.hydrateDocuments(allUnder);
 		Map<String, AlbumDateRange> albumDates = albumDateCoverage(allUnder);
+		Map<String, LocalDate> latestMediaUpload = latestMediaUploadByAlbum(allUnder);
 
 		List<Document> candidates = new ArrayList<>();
 		for (Document document : rootItems) {
@@ -163,9 +166,9 @@ public class PhotoService {
 			Comparator.comparing((Document document) -> resultSortDate(document, albumDates), Comparator.reverseOrder())
 				.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
 
-		// Always surface albums uploaded in the last fortnight, even when their
-		// photos have old EXIF dates that would otherwise bury them.
-		List<Document> top = selectDefaultResults(candidates);
+		// Surface albums whose photos were uploaded recently (not folder.created —
+		// migrated albums share a recent created stamp and would crowd out new ones).
+		List<Document> top = selectDefaultResults(candidates, latestMediaUpload);
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
 		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
 			.map(this::toDto).toList();
@@ -175,35 +178,106 @@ public class PhotoService {
 			new ArrayList<>(videoDtos));
 	}
 
-	private List<Document> selectDefaultResults(List<Document> sortedCandidates) {
-		LocalDate recentCutoff = LocalDate.now().minusDays(14);
-		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
-		List<Document> selected = new ArrayList<>();
+	/**
+	 * Photos may exist under an album path without a folder document (failed folder
+	 * create / partial upload). Materialize top-level album folders so they appear
+	 * in default results and can be opened/edited.
+	 */
+	private void ensureMissingTopLevelAlbumFolders() {
+		List<Document> allUnder = documentDao.findUnderFolderPath(PHOTOS_ROOT);
+		Set<String> albumNames = new LinkedHashSet<>();
+		for (Document document : allUnder) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || !parent.startsWith(PHOTOS_ROOT + "/")) {
+				continue;
+			}
+			String relative = parent.substring(PHOTOS_ROOT.length() + 1);
+			int slash = relative.indexOf('/');
+			String albumName = slash < 0 ? relative : relative.substring(0, slash);
+			if (StringUtils.isNotBlank(albumName)) {
+				albumNames.add(albumName);
+			}
+		}
+		for (String albumName : albumNames) {
+			if (documentDao.getFolder(PHOTOS_ROOT, albumName) != null) {
+				continue;
+			}
+			Map<String, Object> meta = parseMetaDataChunk(findUploadMetaChunkForFolder(albumName));
+			LOGGER.info("Creating missing photo album folder document for '{}'", albumName);
+			documentService.createPhotosDirectory(PHOTOS_ROOT, albumName, meta == null || meta.isEmpty() ? null : meta);
+			refreshAlbumFolderDates(albumName);
+		}
+	}
 
+	private String findUploadMetaChunkForFolder(String albumName) {
+		PhotoUploadJob job = photoUploadJobDao.findLatestByFolderName(albumName);
+		return job == null ? null : job.getMetaDataChunk();
+	}
+
+	/** Latest media {@code created} date under each album folder path. */
+	private Map<String, LocalDate> latestMediaUploadByAlbum(List<Document> documents) {
+		Map<String, LocalDate> latest = new HashMap<>();
+		if (documents == null) {
+			return latest;
+		}
+		for (Document document : documents) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)
+				|| document.getCreated() == null) {
+				continue;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || PHOTOS_ROOT.equals(parent) || !isUnderPhotosRoot(parent)) {
+				continue;
+			}
+			LocalDate created = document.getCreated().toLocalDate();
+			for (String ancestor : albumAncestors(parent)) {
+				latest.merge(ancestor, created, (a, b) -> a.isAfter(b) ? a : b);
+			}
+		}
+		return latest;
+	}
+
+	private List<Document> selectDefaultResults(List<Document> sortedCandidates,
+		Map<String, LocalDate> latestMediaUpload) {
+		LocalDate recentCutoff = LocalDate.now().minusDays(7);
+		List<Document> recentlyUploadedAlbums = new ArrayList<>();
 		for (Document document : sortedCandidates) {
 			if (document == null || document.getId() == null || !document.isFolder()) {
 				continue;
 			}
-			if (document.getCreated() == null || document.getCreated().toLocalDate().isBefore(recentCutoff)) {
-				continue;
+			LocalDate latestUpload = latestMediaUpload.get(folderFullPath(document));
+			if (latestUpload != null && !latestUpload.isBefore(recentCutoff)) {
+				recentlyUploadedAlbums.add(document);
+			}
+		}
+		recentlyUploadedAlbums.sort(Comparator
+			.comparing((Document document) -> latestMediaUpload.get(folderFullPath(document)),
+				Comparator.nullsLast(Comparator.reverseOrder()))
+			.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
+
+		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
+		List<Document> selected = new ArrayList<>();
+		for (Document document : recentlyUploadedAlbums) {
+			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
+				break;
 			}
 			if (seen.add(document.getId())) {
 				selected.add(document);
 			}
 		}
 		for (Document document : sortedCandidates) {
+			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
+				break;
+			}
 			if (document == null || document.getId() == null) {
 				continue;
 			}
 			if (seen.add(document.getId())) {
 				selected.add(document);
 			}
-			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
-				break;
-			}
-		}
-		if (selected.size() > DEFAULT_RESULTS_LIMIT) {
-			return selected.subList(0, DEFAULT_RESULTS_LIMIT);
 		}
 		return selected;
 	}
