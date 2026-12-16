@@ -538,7 +538,8 @@ public class PhotoService {
 				}
 				String relativePath = entry.getKey();
 				PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
-				if (jobFile == null || jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+				if (jobFile == null || jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED
+					|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
 					continue;
 				}
 				try {
@@ -552,16 +553,43 @@ public class PhotoService {
 				}
 				refreshJobCompletion(job);
 				photoUploadJobDao.update(job);
-				refreshAlbumFolderDates(job.getFolderName());
-			}
-			job = photoUploadJobDao.getById(jobId);
-			if (job != null) {
-				refreshJobCompletion(job);
-				photoUploadJobDao.update(job);
-				refreshAlbumFolderDates(job.getFolderName());
+				try {
+					refreshAlbumFolderDates(job.getFolderName());
+				} catch (Exception e) {
+					LOGGER.warn("Failed refreshing album dates during Google import job " + jobId, e);
+				}
 			}
 		} catch (Exception e) {
 			LOGGER.warn("Google Photos import worker failed for job " + jobId, e);
+		} finally {
+			finalizeGoogleShareImport(jobId);
+		}
+	}
+
+	/**
+	 * Mark any leftover PENDING files failed so the job cannot sit at e.g. 88%
+	 * forever.
+	 */
+	private void finalizeGoogleShareImport(UUID jobId) {
+		try {
+			PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+				return;
+			}
+			List<PhotoUploadJobFile> pending = photoUploadJobFileDao.findByJobIdAndStatus(jobId,
+				PhotoUploadJobFileStatus.PENDING);
+			for (PhotoUploadJobFile jobFile : pending) {
+				markJobFileFailed(job, jobFile, "Google Photos import stopped before this file finished");
+			}
+			refreshJobCompletion(job);
+			photoUploadJobDao.update(job);
+			try {
+				refreshAlbumFolderDates(job.getFolderName());
+			} catch (Exception e) {
+				LOGGER.warn("Failed refreshing album dates after Google import job " + jobId, e);
+			}
+		} catch (Exception e) {
+			LOGGER.warn("Failed to finalize Google Photos import job " + jobId, e);
 		}
 	}
 
@@ -782,9 +810,9 @@ public class PhotoService {
 		dto.setUploadedCount(job.getUploadedCount());
 		dto.setFailedCount(job.getFailedCount());
 		dto.setPendingCount(job.getPendingCount());
-		dto.setPercentComplete(job.getTotalCount() <= 0
-			? 100
-			: Math.min(100, (int) Math.round(100.0 * job.getUploadedCount() / job.getTotalCount())));
+		int settled = job.getUploadedCount() + job.getFailedCount();
+		dto.setPercentComplete(
+			job.getTotalCount() <= 0 ? 100 : Math.min(100, (int) Math.round(100.0 * settled / job.getTotalCount())));
 		dto.setCreated(job.getCreated());
 		dto.setUpdated(job.getUpdated());
 		if (includePendingPaths && job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
