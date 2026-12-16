@@ -1,5 +1,6 @@
 package au.com.mason.expensemanager.service;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -7,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -26,6 +28,7 @@ import au.com.mason.expensemanager.domain.EntityMetadataType;
 import au.com.mason.expensemanager.dto.MaintenanceTotalBackfillDto;
 import au.com.mason.expensemanager.dto.MaintenanceTotalBackfillDto.Status;
 import au.com.mason.expensemanager.pdf.invoice.MaintenanceInvoiceTotalExtractor;
+import au.com.mason.expensemanager.util.PhotoDateMetadata;
 import au.com.mason.expensemanager.util.S3Keys;
 
 @Component
@@ -167,7 +170,7 @@ public class DocumentService {
 				Map<String, Object> merged = existing.getMetaData() == null
 					? new LinkedHashMap<>()
 					: new LinkedHashMap<>(existing.getMetaData());
-				merged.putAll(metaData);
+				mergeIncomingPhotoFolderMeta(merged, metaData);
 				existing.setMetaData(merged);
 				persistMetadata(existing);
 				hydrateDocument(existing);
@@ -180,6 +183,44 @@ public class DocumentService {
 		directory.setFolderPath(parent);
 		directory.setMetaData(metaData);
 		return createDirectory(directory);
+	}
+
+	/**
+	 * Merge upload tags onto an existing album folder without clobbering its
+	 * identity or shrinking its timeline. Dates are unioned (min from / max to); an
+	 * existing {@code name} is kept; other keys are overwritten from the upload.
+	 */
+	private static void mergeIncomingPhotoFolderMeta(Map<String, Object> existing, Map<String, Object> incoming) {
+		if (existing == null || incoming == null || incoming.isEmpty()) {
+			return;
+		}
+		Object existingName = existing.get("name");
+		for (Map.Entry<String, Object> entry : incoming.entrySet()) {
+			String key = entry.getKey();
+			if (key == null || entry.getValue() == null) {
+				continue;
+			}
+			if (PhotoDateMetadata.DATE_FROM_KEY.equals(key) || PhotoDateMetadata.DATE_TO_KEY.equals(key)) {
+				continue;
+			}
+			if ("name".equals(key) && existingName != null && !String.valueOf(existingName).isBlank()) {
+				continue;
+			}
+			existing.put(key, entry.getValue());
+		}
+		unionPhotoFolderDates(existing, incoming);
+	}
+
+	private static void unionPhotoFolderDates(Map<String, Object> existing, Map<String, Object> incoming) {
+		Optional<LocalDate[]> existingRange = PhotoDateMetadata.readDateRange(existing);
+		Optional<LocalDate[]> incomingRange = PhotoDateMetadata.readDateRange(incoming);
+		Optional<LocalDate[]> united = PhotoDateMetadata.unionRanges(existingRange.orElse(null),
+			incomingRange.orElse(null));
+		if (united.isEmpty()) {
+			return;
+		}
+		existing.put(PhotoDateMetadata.DATE_FROM_KEY, united.get()[0].toString());
+		existing.put(PhotoDateMetadata.DATE_TO_KEY, united.get()[1].toString());
 	}
 
 	public Document createDocumentFromEmailForExpense(byte[] file, String fileName) throws Exception {
