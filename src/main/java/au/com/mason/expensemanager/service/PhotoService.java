@@ -123,8 +123,16 @@ public class PhotoService {
 		List<Document> candidates = documentDao.findUnderFolderPath(PHOTOS_ROOT);
 		documentService.hydrateDocuments(candidates);
 		Map<String, AlbumDateRange> albumDates = albumDateCoverage(candidates);
+		Set<String> albumsMatchingKeywords = albumPathsMatchingKeywords(candidates, searchParamsDto.getKeyWords());
+		Map<String, Object> metaCriteria = parseMetaDataChunk(searchParamsDto.getMetaDataChunk());
+		if (metaCriteria != null) {
+			metaCriteria.remove(PhotoDateMetadata.DATE_FROM_KEY);
+			metaCriteria.remove(PhotoDateMetadata.DATE_TO_KEY);
+		}
+		Set<String> albumsMatchingMeta = albumPathsMatchingMetadata(candidates, metaCriteria);
 
-		List<Document> matched = filterMatches(candidates, searchParamsDto, searchFrom, searchTo, albumDates);
+		List<Document> matched = filterMatches(candidates, searchParamsDto, searchFrom, searchTo, albumDates,
+			albumsMatchingKeywords, albumsMatchingMeta);
 		List<Document> matchedFolders = matched.stream().filter(Document::isFolder).toList();
 		List<String> matchedFolderPaths = matchedFolders.stream().map(PhotoService::folderFullPath).toList();
 
@@ -162,15 +170,14 @@ public class PhotoService {
 			}
 		}
 
-		// Sort by capture/album timeline only — not document.created. Migrated
-		// libraries share a recent created stamp; boosting on that put 2010
-		// albums first (same upload day → alphabetical 010111…) and buried
-		// albums whose photos are actually from last month.
 		candidates.sort(
 			Comparator.comparing((Document document) -> resultSortDate(document, albumDates), Comparator.reverseOrder())
 				.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
 
-		List<Document> top = candidates.stream().limit(DEFAULT_RESULTS_LIMIT).toList();
+		// Albums created today (e.g. Photos-1-001 export renamed via name/person
+		// meta, with old EXIF) still surface first; older migrated folders keep
+		// capture-date order so 2010 albums don't crowd the top.
+		List<Document> top = selectDefaultResults(candidates);
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
 		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
 			.map(this::toDto).toList();
@@ -178,6 +185,49 @@ public class PhotoService {
 			.map(this::toDto).toList();
 		return new PhotoSearchResultsDto(new ArrayList<>(folderDtos), new ArrayList<>(photoDtos),
 			new ArrayList<>(videoDtos));
+	}
+
+	/**
+	 * Prefer folders whose folder row was created today (new uploads), then fill
+	 * from capture-date order. Does not use media {@code created} — migration
+	 * stamped every photo with a recent import time.
+	 */
+	private List<Document> selectDefaultResults(List<Document> sortedByCaptureDate) {
+		LocalDate today = LocalDate.now();
+		List<Document> createdToday = new ArrayList<>();
+		for (Document document : sortedByCaptureDate) {
+			if (document == null || document.getId() == null || !document.isFolder()) {
+				continue;
+			}
+			if (document.getCreated() != null && today.equals(document.getCreated().toLocalDate())) {
+				createdToday.add(document);
+			}
+		}
+		createdToday.sort(Comparator.comparing(Document::getCreated, Comparator.nullsLast(Comparator.reverseOrder()))
+			.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
+
+		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
+		List<Document> selected = new ArrayList<>();
+		for (Document document : createdToday) {
+			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
+				break;
+			}
+			if (seen.add(document.getId())) {
+				selected.add(document);
+			}
+		}
+		for (Document document : sortedByCaptureDate) {
+			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
+				break;
+			}
+			if (document == null || document.getId() == null) {
+				continue;
+			}
+			if (seen.add(document.getId())) {
+				selected.add(document);
+			}
+		}
+		return selected;
 	}
 
 	/**
@@ -1265,7 +1315,8 @@ public class PhotoService {
 	}
 
 	private List<Document> filterMatches(List<Document> candidates, SearchParamsDto searchParamsDto,
-		LocalDate searchFrom, LocalDate searchTo, Map<String, AlbumDateRange> albumDates) {
+		LocalDate searchFrom, LocalDate searchTo, Map<String, AlbumDateRange> albumDates,
+		Set<String> albumsMatchingKeywords, Set<String> albumsMatchingMeta) {
 		String keywords = searchParamsDto.getKeyWords();
 		Map<String, Object> metaCriteria = parseMetaDataChunk(searchParamsDto.getMetaDataChunk());
 		if (metaCriteria != null) {
@@ -1277,11 +1328,12 @@ public class PhotoService {
 		boolean hasTypeFilter = !fileTypes.isEmpty();
 		List<Document> matched = new ArrayList<>();
 		for (Document document : candidates) {
-			if (!StringUtils.isBlank(keywords) && !keywordsMatch(document, keywords)) {
+			if (!StringUtils.isBlank(keywords)
+				&& !documentMatchesKeywords(document, keywords, albumsMatchingKeywords)) {
 				continue;
 			}
 			if (metaCriteria != null && !metaCriteria.isEmpty()
-				&& !metadataMatches(document.getMetaData(), metaCriteria)) {
+				&& !documentMatchesMetadata(document, metaCriteria, albumsMatchingMeta)) {
 				continue;
 			}
 			if (hasDateFilter && !documentMatchesDate(document, searchFrom, searchTo, albumDates)) {
@@ -1293,6 +1345,73 @@ public class PhotoService {
 			matched.add(document);
 		}
 		return matched;
+	}
+
+	/**
+	 * Album folder paths where at least one contained media item matches keywords
+	 * (so searching "Spike" finds the album even when only photos are tagged).
+	 */
+	private Set<String> albumPathsMatchingKeywords(List<Document> documents, String keywords) {
+		Set<String> paths = new HashSet<>();
+		if (documents == null || StringUtils.isBlank(keywords)) {
+			return paths;
+		}
+		for (Document document : documents) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			if (!keywordsMatch(document, keywords)) {
+				continue;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || !isUnderPhotosRoot(parent) || PHOTOS_ROOT.equals(parent)) {
+				continue;
+			}
+			paths.addAll(albumAncestors(parent));
+		}
+		return paths;
+	}
+
+	/**
+	 * Album folder paths where at least one contained media item matches place /
+	 * name / person criteria.
+	 */
+	private Set<String> albumPathsMatchingMetadata(List<Document> documents, Map<String, Object> criteria) {
+		Set<String> paths = new HashSet<>();
+		if (documents == null || criteria == null || criteria.isEmpty()) {
+			return paths;
+		}
+		for (Document document : documents) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			if (!metadataMatches(document.getMetaData(), criteria)) {
+				continue;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || !isUnderPhotosRoot(parent) || PHOTOS_ROOT.equals(parent)) {
+				continue;
+			}
+			paths.addAll(albumAncestors(parent));
+		}
+		return paths;
+	}
+
+	private boolean documentMatchesKeywords(Document document, String keywords, Set<String> albumsMatchingKeywords) {
+		if (keywordsMatch(document, keywords)) {
+			return true;
+		}
+		return document.isFolder() && albumsMatchingKeywords != null
+			&& albumsMatchingKeywords.contains(folderFullPath(document));
+	}
+
+	private boolean documentMatchesMetadata(Document document, Map<String, Object> criteria,
+		Set<String> albumsMatchingMeta) {
+		if (metadataMatches(document.getMetaData(), criteria)) {
+			return true;
+		}
+		return document.isFolder() && albumsMatchingMeta != null
+			&& albumsMatchingMeta.contains(folderFullPath(document));
 	}
 
 	private boolean documentMatchesDate(Document document, LocalDate searchFrom, LocalDate searchTo,
