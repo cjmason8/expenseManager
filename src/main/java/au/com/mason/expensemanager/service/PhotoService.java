@@ -48,6 +48,7 @@ import au.com.mason.expensemanager.util.GooglePhotosShareClient;
 import au.com.mason.expensemanager.util.ImageCaptureDates;
 import au.com.mason.expensemanager.util.ImageOrientations;
 import au.com.mason.expensemanager.util.ImageThumbnails;
+import au.com.mason.expensemanager.util.PhotoAlbumNaming;
 import au.com.mason.expensemanager.util.PhotoDateMetadata;
 import au.com.mason.expensemanager.util.S3Keys;
 import au.com.mason.expensemanager.util.VideoPlaybacks;
@@ -414,6 +415,7 @@ public class PhotoService {
 		}
 
 		String targetFolderName = StringUtils.trimToNull(request.getTargetFolderName());
+		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
 		if (targetFolderName != null) {
 			if (targetFolderName.contains("/") || targetFolderName.contains("\\")) {
 				throw new IllegalArgumentException("targetFolderName must be a top-level album name");
@@ -423,9 +425,16 @@ public class PhotoService {
 				throw new IllegalArgumentException("Album folder not found: " + targetFolderName);
 			}
 			paths = remapPathsIntoFolder(paths, targetFolderName);
+		} else {
+			String derived = deriveJobFolderName(paths);
+			if (derived != null) {
+				String allocated = allocateDisambiguatedAlbumFolder(derived, uploadMeta);
+				if (!allocated.equals(derived)) {
+					paths = remapPathsIntoFolder(paths, allocated);
+				}
+			}
 		}
 
-		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
 		String folderName = deriveJobFolderName(paths);
 		if (folderName == null && targetFolderName != null) {
 			folderName = targetFolderName;
@@ -476,7 +485,7 @@ public class PhotoService {
 		if (request == null || StringUtils.isBlank(request.getShareUrl())) {
 			throw new IllegalArgumentException("Google Photos share URL is required");
 		}
-		String folderName = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
+		String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
 		ensurePhotosRoot();
 
 		GooglePhotosShareClient.ShareAlbum album = GooglePhotosShareClient.listAlbum(request.getShareUrl());
@@ -496,16 +505,26 @@ public class PhotoService {
 			throw new IllegalArgumentException("No photos or videos found in the shared Google Photos album");
 		}
 
-		Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, folderName);
-		List<String> relativePaths = probes.stream().map(probe -> folderName + "/" + probe.fileName()).toList();
-
+		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
+		String folderName;
 		PhotoUploadJobCreateDto create = new PhotoUploadJobCreateDto();
-		create.setRelativePaths(relativePaths);
 		create.setMetaDataChunk(request.getMetaDataChunk());
 		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
-		if (existingAlbum != null && existingAlbum.isFolder()) {
-			create.setTargetFolderName(folderName);
+		if (request.isMergeIntoExisting()) {
+			Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, requestedFolder);
+			if (existingAlbum == null || !existingAlbum.isFolder()) {
+				throw new IllegalArgumentException("Album folder not found: " + requestedFolder);
+			}
+			folderName = requestedFolder;
+		} else {
+			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
+			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
 		}
+		// Always target the resolved folder so createUploadJob does not allocate again
+		// (which would desync Google download paths from the job manifest).
+		create.setTargetFolderName(folderName);
+		List<String> relativePaths = probes.stream().map(probe -> folderName + "/" + probe.fileName()).toList();
+		create.setRelativePaths(relativePaths);
 
 		PhotoUploadJobDto jobDto = createUploadJob(create);
 		UUID jobId = jobDto.getId();
@@ -839,6 +858,131 @@ public class PhotoService {
 			// so a re-upload with tags still becomes searchable.
 			documentService.createPhotosDirectory(PHOTOS_ROOT, topFolder, folderMeta);
 		}
+	}
+
+	/**
+	 * Picks a top-level album folder name for a new upload. When {@code requested}
+	 * collides with an existing plain album (or dated siblings in the same family),
+	 * the existing plain folder is renamed with its month-year and the new album
+	 * gets a month-year suffix from {@code incomingMeta}.
+	 */
+	String allocateDisambiguatedAlbumFolder(String requested, Map<String, Object> incomingMeta) {
+		String requestedName = StringUtils.trimToEmpty(requested);
+		if (requestedName.isEmpty()) {
+			throw new IllegalArgumentException("Album folder name is required");
+		}
+		String base = PhotoAlbumNaming.albumBaseName(requestedName);
+		List<Document> family = listAlbumFamily(base);
+		Document plain = family.stream().filter(doc -> base.equalsIgnoreCase(doc.getFileName())).findFirst()
+			.orElse(null);
+		boolean familyHasDatedSibling = family.stream().anyMatch(doc -> !base.equalsIgnoreCase(doc.getFileName()));
+
+		if (plain == null && !familyHasDatedSibling && !PhotoAlbumNaming.hasMonthYearSuffix(requestedName)) {
+			return uniqueTopLevelAlbumName(requestedName);
+		}
+
+		if (plain != null) {
+			documentService.hydrateDocument(plain);
+			String existingSuffix = PhotoAlbumNaming.monthYearSuffix(plain.getMetaData()).orElse("Undated");
+			String renamed = uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(base, existingSuffix),
+				plain.getId());
+			if (!renamed.equals(plain.getFileName())) {
+				LOGGER.info("Renaming album folder '{}' → '{}' before new upload", plain.getFileName(), renamed);
+				plain.setOriginalFileName(plain.getFileName());
+				plain.setFileName(renamed);
+				documentService.updateDocument(plain);
+			}
+		}
+
+		if (PhotoAlbumNaming.hasMonthYearSuffix(requestedName)) {
+			return uniqueTopLevelAlbumName(requestedName);
+		}
+		Optional<String> newSuffix = PhotoAlbumNaming.monthYearSuffix(incomingMeta);
+		if (newSuffix.isEmpty()) {
+			// Plain name is free after rename; keep it until media dates are stamped.
+			return uniqueTopLevelAlbumName(base);
+		}
+		return uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(base, newSuffix.get()));
+	}
+
+	/**
+	 * After album dates are known, rename a plain family member so it carries a
+	 * month-year suffix when related dated albums already exist.
+	 */
+	void refineAlbumFolderNameAfterDates(String folderName) {
+		if (StringUtils.isBlank(folderName) || PhotoAlbumNaming.hasMonthYearSuffix(folderName)) {
+			return;
+		}
+		Document folder = documentDao.getFolder(PHOTOS_ROOT, folderName);
+		if (folder == null || !folder.isFolder()) {
+			return;
+		}
+		documentService.hydrateDocument(folder);
+		String base = PhotoAlbumNaming.albumBaseName(folder.getFileName());
+		boolean hasDatedSibling = listAlbumFamily(base).stream()
+			.anyMatch(doc -> !doc.getId().equals(folder.getId()) && !base.equalsIgnoreCase(doc.getFileName()));
+		if (!hasDatedSibling) {
+			return;
+		}
+		Optional<String> suffix = PhotoAlbumNaming.monthYearSuffix(folder.getMetaData());
+		if (suffix.isEmpty()) {
+			return;
+		}
+		String renamed = uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(base, suffix.get()),
+			folder.getId());
+		if (renamed.equals(folder.getFileName())) {
+			return;
+		}
+		LOGGER.info("Refining album folder '{}' → '{}' after dates", folder.getFileName(), renamed);
+		folder.setOriginalFileName(folder.getFileName());
+		folder.setFileName(renamed);
+		documentService.updateDocument(folder);
+		PhotoUploadJob job = photoUploadJobDao.findLatestByFolderName(folderName);
+		if (job != null && folderName.equals(job.getFolderName())) {
+			job.setFolderName(renamed);
+			photoUploadJobDao.update(job);
+		}
+	}
+
+	private List<Document> listAlbumFamily(String baseName) {
+		String base = PhotoAlbumNaming.albumBaseName(baseName);
+		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
+		List<Document> family = new ArrayList<>();
+		for (Document doc : rootItems) {
+			if (doc != null && doc.isFolder() && PhotoAlbumNaming.sameAlbumFamily(doc.getFileName(), base)) {
+				family.add(doc);
+			}
+		}
+		return family;
+	}
+
+	private String uniqueTopLevelAlbumName(String candidate) {
+		return uniqueTopLevelAlbumName(candidate, null);
+	}
+
+	private String uniqueTopLevelAlbumName(String candidate, UUID ignoreId) {
+		String name = StringUtils.trimToEmpty(candidate);
+		if (name.isEmpty()) {
+			name = "Album";
+		}
+		if (!albumNameTaken(name, ignoreId)) {
+			return name;
+		}
+		for (int i = 2; i < 10_000; i++) {
+			String numbered = name + " (" + i + ")";
+			if (!albumNameTaken(numbered, ignoreId)) {
+				return numbered;
+			}
+		}
+		return name + " (" + UUID.randomUUID() + ")";
+	}
+
+	private boolean albumNameTaken(String name, UUID ignoreId) {
+		Document existing = documentDao.getFolder(PHOTOS_ROOT, name);
+		if (existing == null || !existing.isFolder()) {
+			return false;
+		}
+		return ignoreId == null || !ignoreId.equals(existing.getId());
 	}
 
 	/**
@@ -1813,17 +1957,17 @@ public class PhotoService {
 		}
 		LocalDate from = united.get()[0];
 		LocalDate to = united.get()[1];
-		if (existing != null && from.equals(existing[0]) && to.equals(existing[1])) {
-			return;
+		if (existing == null || !from.equals(existing[0]) || !to.equals(existing[1])) {
+			Map<String, Object> meta = folder.getMetaData() == null
+				? new LinkedHashMap<>()
+				: new LinkedHashMap<>(folder.getMetaData());
+			meta.put(PhotoDateMetadata.DATE_FROM_KEY, from.toString());
+			meta.put(PhotoDateMetadata.DATE_TO_KEY, to.toString());
+			folder.setMetaData(meta);
+			documentService.updateDocument(folder);
+			LOGGER.info("Stamped album dates on folder {} from {} to {}", topFolderName, from, to);
 		}
-		Map<String, Object> meta = folder.getMetaData() == null
-			? new LinkedHashMap<>()
-			: new LinkedHashMap<>(folder.getMetaData());
-		meta.put(PhotoDateMetadata.DATE_FROM_KEY, from.toString());
-		meta.put(PhotoDateMetadata.DATE_TO_KEY, to.toString());
-		folder.setMetaData(meta);
-		documentService.updateDocument(folder);
-		LOGGER.info("Stamped album dates on folder {} from {} to {}", topFolderName, from, to);
+		refineAlbumFolderNameAfterDates(topFolderName);
 	}
 
 	private record AlbumDateRange(LocalDate from, LocalDate to) {
