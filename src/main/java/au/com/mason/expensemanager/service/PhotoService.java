@@ -88,6 +88,7 @@ public class PhotoService {
 	 * encode.
 	 */
 	private final ConcurrentHashMap<UUID, Object> movPlaybackLocks = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<UUID, Object> videoThumbnailLocks = new ConcurrentHashMap<>();
 
 	public PhotoService(DocumentDao documentDao, DocumentService documentService, DocumentMapper documentMapper,
 		S3Service s3Service, PhotoUploadJobDao photoUploadJobDao, PhotoUploadJobFileDao photoUploadJobFileDao) {
@@ -362,6 +363,7 @@ public class PhotoService {
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
 				queueThumbnail(saved, bytes);
 			}
+			queueVideoThumbnail(saved);
 			queueMovPlayback(saved);
 			uploaded.add(toDto(saved));
 		}
@@ -535,6 +537,7 @@ public class PhotoService {
 					if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
 						queueThumbnail(saved, bytes);
 					}
+					queueVideoThumbnail(saved);
 					queueMovPlayback(saved);
 				} else {
 					mergeStaticUploadMeta(existing, uploadMeta);
@@ -1094,11 +1097,18 @@ public class PhotoService {
 	}
 
 	public byte[] getThumbnailBytes(UUID id) throws Exception {
-		Document document = requirePhotosImage(id);
+		Document document = requirePhotosMedia(id);
 		String originalKey = document.getFilePath();
 		String thumbKey = ImageThumbnails.thumbnailKey(originalKey);
 		if (s3Service.objectExists(thumbKey)) {
 			return s3Service.getObjectAsBytes(thumbKey);
+		}
+		if (isVideoDocument(document)) {
+			ensureVideoThumbnailDerivative(document);
+			if (s3Service.objectExists(thumbKey)) {
+				return s3Service.getObjectAsBytes(thumbKey);
+			}
+			throw new IllegalArgumentException("Video thumbnail not available yet");
 		}
 		byte[] original = s3Service.getObjectAsBytes(originalKey);
 		cacheMissingDerivatives(id, originalKey, original);
@@ -1130,7 +1140,7 @@ public class PhotoService {
 	}
 
 	public String getThumbnailContentType(UUID id) throws Exception {
-		requirePhotosImage(id);
+		requirePhotosMedia(id);
 		return ImageThumbnails.THUMB_CONTENT_TYPE;
 	}
 
@@ -1140,13 +1150,7 @@ public class PhotoService {
 	}
 
 	private Document requirePhotosImage(UUID id) throws Exception {
-		Document document = documentService.getById(id);
-		if (document == null || document.isFolder()) {
-			throw new IllegalArgumentException("Photo not found");
-		}
-		if (!isUnderPhotosRoot(document.getFolderPath())) {
-			throw new IllegalArgumentException("Document is not a photo");
-		}
+		Document document = requirePhotosMedia(id);
 		if (isVideoDocument(document)) {
 			throw new IllegalArgumentException("Videos do not have image previews");
 		}
@@ -1186,11 +1190,68 @@ public class PhotoService {
 		thumbnailExecutor.execute(() -> storeImageDerivatives(id, filePath, imageBytes));
 	}
 
+	private void queueVideoThumbnail(Document saved) {
+		if (saved == null || saved.getId() == null || !isVideoDocument(saved)) {
+			return;
+		}
+		thumbnailExecutor.execute(() -> ensureVideoThumbnailDerivative(saved));
+	}
+
 	private void queueMovPlayback(Document saved) {
 		if (saved == null || saved.getId() == null || !VideoPlaybacks.isMovFileName(saved.getFileName())) {
 			return;
 		}
 		thumbnailExecutor.execute(() -> ensureMovPlaybackDerivative(saved));
+	}
+
+	private void ensureVideoThumbnailDerivative(Document document) {
+		if (document == null || document.getId() == null || !isVideoDocument(document)) {
+			return;
+		}
+		Object lock = videoThumbnailLocks.computeIfAbsent(document.getId(), id -> new Object());
+		synchronized (lock) {
+			try {
+				String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
+				if (s3Service.objectExists(thumbKey)) {
+					return;
+				}
+				if (!VideoPlaybacks.isFfmpegAvailable()) {
+					LOGGER.warn("ffmpeg not available; cannot extract thumbnail for video {}", document.getId());
+					return;
+				}
+				Path tempDir = null;
+				try {
+					tempDir = Files.createTempDirectory("video-thumb-");
+					String extension = extensionOfFileName(document.getFileName());
+					Path input = tempDir.resolve("source." + (extension != null ? extension : "mp4"));
+					Path output = tempDir.resolve("thumb.jpg");
+					Files.write(input, s3Service.getObjectAsBytes(document.getFilePath()));
+					if (!VideoPlaybacks.extractJpegThumbnail(input, output, ImageThumbnails.MAX_EDGE_PX)) {
+						LOGGER.warn("Failed to extract JPEG thumbnail for video {}", document.getId());
+						return;
+					}
+					s3Service.putObject(thumbKey, Files.readAllBytes(output), ImageThumbnails.THUMB_CONTENT_TYPE);
+					LOGGER.info("Cached video thumbnail for {}", document.getId());
+				} catch (Exception e) {
+					LOGGER.warn("Failed to create video thumbnail for " + document.getId(), e);
+				} finally {
+					cleanupTempDir(tempDir);
+				}
+			} finally {
+				videoThumbnailLocks.remove(document.getId(), lock);
+			}
+		}
+	}
+
+	private static String extensionOfFileName(String fileName) {
+		if (fileName == null) {
+			return null;
+		}
+		int dot = fileName.lastIndexOf('.');
+		if (dot < 0 || dot == fileName.length() - 1) {
+			return null;
+		}
+		return fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
 	}
 
 	private void storeImageDerivatives(UUID id, String filePath, byte[] imageBytes) {

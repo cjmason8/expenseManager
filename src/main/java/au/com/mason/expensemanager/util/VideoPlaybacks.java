@@ -33,6 +33,14 @@ public final class VideoPlaybacks {
 		return fileName.toLowerCase(Locale.ROOT).endsWith(".mov");
 	}
 
+	public static boolean isVideoFileName(String fileName) {
+		if (fileName == null) {
+			return false;
+		}
+		String lower = fileName.toLowerCase(Locale.ROOT);
+		return lower.endsWith(".mov") || lower.endsWith(".mp4");
+	}
+
 	public static String playbackKey(String originalObjectKey) {
 		String key = S3Keys.normalize(originalObjectKey);
 		int slash = key.lastIndexOf('/');
@@ -54,6 +62,45 @@ public final class VideoPlaybacks {
 		} catch (Exception e) {
 			return false;
 		}
+	}
+
+	/**
+	 * Grabs a single JPEG frame from {@code input} for grid thumbnails. Tries ~1s
+	 * in, then the start, so short clips still get a frame.
+	 */
+	public static boolean extractJpegThumbnail(Path input, Path output, int maxEdgePx)
+		throws IOException, InterruptedException {
+		if (input == null || output == null || !Files.isRegularFile(input) || maxEdgePx <= 0) {
+			return false;
+		}
+		if (extractJpegThumbnailAt(input, output, maxEdgePx, "1")) {
+			return true;
+		}
+		return extractJpegThumbnailAt(input, output, maxEdgePx, "0");
+	}
+
+	private static boolean extractJpegThumbnailAt(Path input, Path output, int maxEdgePx, String seekSeconds)
+		throws IOException, InterruptedException {
+		Files.createDirectories(output.getParent() != null ? output.getParent() : Path.of("."));
+		Files.deleteIfExists(output);
+		ProcessBuilder builder = new ProcessBuilder("ffmpeg", "-y", "-ss", seekSeconds, "-i",
+			input.toAbsolutePath().toString(), "-frames:v", "1", "-vf", "scale=" + maxEdgePx + ":-2", "-q:v", "3",
+			output.toAbsolutePath().toString());
+		builder.redirectErrorStream(true);
+		Process process = builder.start();
+		process.getInputStream().transferTo(java.io.OutputStream.nullOutputStream());
+		boolean finished = process.waitFor(60, TimeUnit.SECONDS);
+		if (!finished) {
+			process.destroyForcibly();
+			LOGGER.warn("ffmpeg timed out extracting thumbnail from {}", input.getFileName());
+			Files.deleteIfExists(output);
+			return false;
+		}
+		if (process.exitValue() != 0 || !Files.isRegularFile(output) || Files.size(output) == 0) {
+			Files.deleteIfExists(output);
+			return false;
+		}
+		return true;
 	}
 
 	/**
