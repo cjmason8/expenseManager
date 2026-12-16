@@ -26,6 +26,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 
 import au.com.mason.expensemanager.domain.Document;
 import au.com.mason.expensemanager.dto.DocumentDto;
+import au.com.mason.expensemanager.dto.PhotoBulkDeleteDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
@@ -159,6 +160,15 @@ public class PhotosController {
 		photoService.deleteMedia(id);
 		LOGGER.info("leaving PhotosController deletePhoto - " + id);
 		return "{\"result\":\"ok\"}";
+	}
+
+	@PostMapping(value = "/photos/delete", produces = "application/json", consumes = "application/json")
+	String deletePhotos(@RequestBody PhotoBulkDeleteDto request) throws Exception {
+		List<UUID> ids = request == null || request.getIds() == null ? List.of() : request.getIds();
+		LOGGER.info("entering PhotosController deletePhotos - count=" + ids.size());
+		int deleted = photoService.deleteMediaBulk(ids);
+		LOGGER.info("leaving PhotosController deletePhotos - deleted=" + deleted);
+		return "{\"result\":\"ok\",\"deleted\":" + deleted + "}";
 	}
 
 	@GetMapping(value = "/photos/{id}/thumbnail")

@@ -819,6 +819,29 @@ public class PhotoService {
 	}
 
 	/**
+	 * Deletes multiple photos/videos. Continues after individual failures and
+	 * returns how many were removed.
+	 */
+	public int deleteMediaBulk(List<UUID> ids) throws Exception {
+		if (ids == null || ids.isEmpty()) {
+			return 0;
+		}
+		int deleted = 0;
+		for (UUID id : ids) {
+			if (id == null) {
+				continue;
+			}
+			try {
+				deleteMedia(id);
+				deleted++;
+			} catch (IllegalArgumentException e) {
+				LOGGER.warn("Skipping bulk delete for {}: {}", id, e.getMessage());
+			}
+		}
+		return deleted;
+	}
+
+	/**
 	 * Deletes a photos folder, every document under it, S3 objects (including
 	 * thumbnails), and the folder itself.
 	 */
