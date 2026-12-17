@@ -186,9 +186,8 @@ public class PhotoService {
 			Comparator.comparing((Document document) -> resultSortDate(document, albumDates), Comparator.reverseOrder())
 				.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
 
-		// Albums created today (e.g. Photos-1-001 export renamed via name/person
-		// meta, with old EXIF) still surface first; older migrated folders keep
-		// capture-date order so 2010 albums don't crowd the top.
+		// Capture/album date only — do not boost "created today" folders (imports of
+		// old trips would otherwise crowd the default view ahead of recent albums).
 		List<Document> top = selectDefaultResults(candidates);
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
 		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
@@ -200,34 +199,12 @@ public class PhotoService {
 	}
 
 	/**
-	 * Prefer folders whose folder row was created today (new uploads), then fill
-	 * from capture-date order. Does not use media {@code created} — migration
-	 * stamped every photo with a recent import time.
+	 * First {@link #DEFAULT_RESULTS_LIMIT} items already sorted by capture/album
+	 * date.
 	 */
 	private List<Document> selectDefaultResults(List<Document> sortedByCaptureDate) {
-		LocalDate today = LocalDate.now();
-		List<Document> createdToday = new ArrayList<>();
-		for (Document document : sortedByCaptureDate) {
-			if (document == null || document.getId() == null || !document.isFolder()) {
-				continue;
-			}
-			if (document.getCreated() != null && today.equals(document.getCreated().toLocalDate())) {
-				createdToday.add(document);
-			}
-		}
-		createdToday.sort(Comparator.comparing(Document::getCreated, Comparator.nullsLast(Comparator.reverseOrder()))
-			.thenComparing(Document::getFileName, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
-
-		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
 		List<Document> selected = new ArrayList<>();
-		for (Document document : createdToday) {
-			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
-				break;
-			}
-			if (seen.add(document.getId())) {
-				selected.add(document);
-			}
-		}
+		LinkedHashSet<UUID> seen = new LinkedHashSet<>();
 		for (Document document : sortedByCaptureDate) {
 			if (selected.size() >= DEFAULT_RESULTS_LIMIT) {
 				break;
