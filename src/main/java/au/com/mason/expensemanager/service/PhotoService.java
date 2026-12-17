@@ -39,6 +39,7 @@ import au.com.mason.expensemanager.domain.PhotoUploadJobFileStatus;
 import au.com.mason.expensemanager.domain.PhotoUploadJobStatus;
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
+import au.com.mason.expensemanager.dto.PhotoOneDriveShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
@@ -48,6 +49,7 @@ import au.com.mason.expensemanager.util.GooglePhotosShareClient;
 import au.com.mason.expensemanager.util.ImageCaptureDates;
 import au.com.mason.expensemanager.util.ImageOrientations;
 import au.com.mason.expensemanager.util.ImageThumbnails;
+import au.com.mason.expensemanager.util.OneDriveShareClient;
 import au.com.mason.expensemanager.util.PhotoAlbumNaming;
 import au.com.mason.expensemanager.util.PhotoDateMetadata;
 import au.com.mason.expensemanager.util.S3Keys;
@@ -86,8 +88,8 @@ public class PhotoService {
 		thread.setDaemon(true);
 		return thread;
 	});
-	private final ExecutorService googleImportExecutor = Executors.newFixedThreadPool(2, runnable -> {
-		Thread thread = new Thread(runnable, "photo-google-import");
+	private final ExecutorService shareImportExecutor = Executors.newFixedThreadPool(2, runnable -> {
+		Thread thread = new Thread(runnable, "photo-share-import");
 		thread.setDaemon(true);
 		return thread;
 	});
@@ -111,7 +113,7 @@ public class PhotoService {
 	@PreDestroy
 	void shutdownThumbnailExecutor() {
 		thumbnailExecutor.shutdownNow();
-		googleImportExecutor.shutdownNow();
+		shareImportExecutor.shutdownNow();
 	}
 
 	public PhotoSearchResultsDto search(SearchParamsDto searchParamsDto) throws Exception {
@@ -610,9 +612,119 @@ public class PhotoService {
 			probesByPath.put(relativePaths.get(i), probes.get(i));
 		}
 
-		googleImportExecutor.execute(() -> runGoogleShareImport(jobId, probesByPath));
+		shareImportExecutor.execute(() -> runGoogleShareImport(jobId, probesByPath));
 		LOGGER.info("Started Google Photos import job {} folder={} items={}", jobId, folderName, probes.size());
 		return getUploadJob(jobId);
+	}
+
+	/**
+	 * Lists a public OneDrive folder share, creates a normal upload job under
+	 * {@code folderName}, then downloads photos/videos on a background worker.
+	 * Nested OneDrive folders become relative paths under the album.
+	 */
+	public PhotoUploadJobDto importFromOneDriveShare(PhotoOneDriveShareImportDto request) throws Exception {
+		if (request == null || StringUtils.isBlank(request.getShareUrl())) {
+			throw new IllegalArgumentException("OneDrive share URL is required");
+		}
+		String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
+		ensurePhotosRoot();
+
+		OneDriveShareClient.ShareFolder share = OneDriveShareClient.listShare(request.getShareUrl());
+		List<OneDriveShareClient.MediaProbe> probes = new ArrayList<>();
+		Set<String> usedPaths = new HashSet<>();
+		for (OneDriveShareClient.ShareItem item : share.items()) {
+			OneDriveShareClient.MediaProbe probe = OneDriveShareClient.probe(item);
+			String uniquePath = uniqueRelativePath(probe.relativePath(), usedPaths);
+			usedPaths.add(uniquePath.toLowerCase(Locale.ROOT));
+			if (!uniquePath.equals(probe.relativePath())) {
+				String fileName = uniquePath.contains("/")
+					? uniquePath.substring(uniquePath.lastIndexOf('/') + 1)
+					: uniquePath;
+				probe = new OneDriveShareClient.MediaProbe(uniquePath, fileName, probe.contentType(), probe.video(),
+					probe.downloadUrl());
+			}
+			probes.add(probe);
+		}
+		if (probes.isEmpty()) {
+			throw new IllegalArgumentException("No photos or videos found in the shared OneDrive folder");
+		}
+
+		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
+		String folderName;
+		PhotoUploadJobCreateDto create = new PhotoUploadJobCreateDto();
+		create.setMetaDataChunk(request.getMetaDataChunk());
+		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
+		if (request.isMergeIntoExisting()) {
+			Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, requestedFolder);
+			if (existingAlbum == null || !existingAlbum.isFolder()) {
+				throw new IllegalArgumentException("Album folder not found: " + requestedFolder);
+			}
+			folderName = requestedFolder;
+		} else {
+			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
+			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
+		}
+		create.setTargetFolderName(folderName);
+		List<String> relativePaths = probes.stream().map(probe -> folderName + "/" + probe.relativePath()).toList();
+		create.setRelativePaths(relativePaths);
+
+		PhotoUploadJobDto jobDto = createUploadJob(create);
+		UUID jobId = jobDto.getId();
+		Map<String, OneDriveShareClient.MediaProbe> probesByPath = new LinkedHashMap<>();
+		for (int i = 0; i < relativePaths.size(); i++) {
+			probesByPath.put(relativePaths.get(i), probes.get(i));
+		}
+
+		shareImportExecutor.execute(() -> runOneDriveShareImport(jobId, probesByPath));
+		LOGGER.info("Started OneDrive import job {} folder={} items={}", jobId, folderName, probes.size());
+		return getUploadJob(jobId);
+	}
+
+	private void runOneDriveShareImport(UUID jobId, Map<String, OneDriveShareClient.MediaProbe> probesByPath) {
+		try {
+			PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+				return;
+			}
+			Map<String, Object> uploadMeta = parseMetaDataChunk(job.getMetaDataChunk());
+			boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
+			boolean hasFolderPaths = true;
+
+			for (Map.Entry<String, OneDriveShareClient.MediaProbe> entry : probesByPath.entrySet()) {
+				job = photoUploadJobDao.getById(jobId);
+				if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+					LOGGER.info("Stopping OneDrive import for job {} (status={})", jobId,
+						job == null ? "missing" : job.getStatus());
+					return;
+				}
+				String relativePath = entry.getKey();
+				PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+				if (jobFile == null || jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED
+					|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
+					continue;
+				}
+				try {
+					OneDriveShareClient.DownloadedMedia media = OneDriveShareClient.download(entry.getValue());
+					commitJobMedia(jobFile, relativePath, media.fileName(), media.bytes(), media.contentType(),
+						uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
+					markJobFileUploaded(job, jobFile);
+				} catch (Exception e) {
+					LOGGER.warn("Failed OneDrive import file {} for job {}", relativePath, jobId, e);
+					markJobFileFailed(job, jobFile, e.getMessage());
+				}
+				refreshJobCompletion(job);
+				photoUploadJobDao.update(job);
+				try {
+					refreshAlbumFolderDates(job.getFolderName());
+				} catch (Exception e) {
+					LOGGER.warn("Failed refreshing album dates during OneDrive import job " + jobId, e);
+				}
+			}
+		} catch (Exception e) {
+			LOGGER.warn("OneDrive import worker failed for job " + jobId, e);
+		} finally {
+			finalizeShareImport(jobId, "OneDrive");
+		}
 	}
 
 	private void runGoogleShareImport(UUID jobId, Map<String, GooglePhotosShareClient.MediaProbe> probesByPath) {
@@ -658,7 +770,7 @@ public class PhotoService {
 		} catch (Exception e) {
 			LOGGER.warn("Google Photos import worker failed for job " + jobId, e);
 		} finally {
-			finalizeGoogleShareImport(jobId);
+			finalizeShareImport(jobId, "Google Photos");
 		}
 	}
 
@@ -666,7 +778,7 @@ public class PhotoService {
 	 * Mark any leftover PENDING files failed so the job cannot sit at e.g. 88%
 	 * forever.
 	 */
-	private void finalizeGoogleShareImport(UUID jobId) {
+	private void finalizeShareImport(UUID jobId, String sourceLabel) {
 		try {
 			PhotoUploadJob job = photoUploadJobDao.getById(jobId);
 			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
@@ -675,17 +787,17 @@ public class PhotoService {
 			List<PhotoUploadJobFile> pending = photoUploadJobFileDao.findByJobIdAndStatus(jobId,
 				PhotoUploadJobFileStatus.PENDING);
 			for (PhotoUploadJobFile jobFile : pending) {
-				markJobFileFailed(job, jobFile, "Google Photos import stopped before this file finished");
+				markJobFileFailed(job, jobFile, sourceLabel + " import stopped before this file finished");
 			}
 			refreshJobCompletion(job);
 			photoUploadJobDao.update(job);
 			try {
 				refreshAlbumFolderDates(job.getFolderName());
 			} catch (Exception e) {
-				LOGGER.warn("Failed refreshing album dates after Google import job " + jobId, e);
+				LOGGER.warn("Failed refreshing album dates after " + sourceLabel + " import job " + jobId, e);
 			}
 		} catch (Exception e) {
-			LOGGER.warn("Failed to finalize Google Photos import job " + jobId, e);
+			LOGGER.warn("Failed to finalize " + sourceLabel + " import job " + jobId, e);
 		}
 	}
 
@@ -705,6 +817,32 @@ public class PhotoService {
 			}
 		}
 		return stem + "-" + UUID.randomUUID() + ext;
+	}
+
+	private static String uniqueRelativePath(String relativePath, Set<String> usedLowerCase) {
+		String path = StringUtils.trimToEmpty(relativePath).replace('\\', '/').replaceAll("^/+", "");
+		if (path.isEmpty()) {
+			return uniqueFileName("media.jpg", usedLowerCase);
+		}
+		String lower = path.toLowerCase(Locale.ROOT);
+		if (!usedLowerCase.contains(lower)) {
+			return path;
+		}
+		int slash = path.lastIndexOf('/');
+		String parent = slash >= 0 ? path.substring(0, slash + 1) : "";
+		String fileName = slash >= 0 ? path.substring(slash + 1) : path;
+		String uniqueName = uniqueFileName(fileName, Set.of());
+		for (int i = 2; i < 10_000; i++) {
+			int dot = fileName.lastIndexOf('.');
+			String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+			String ext = dot > 0 ? fileName.substring(dot) : "";
+			uniqueName = stem + "-" + i + ext;
+			String candidate = parent + uniqueName;
+			if (!usedLowerCase.contains(candidate.toLowerCase(Locale.ROOT))) {
+				return candidate;
+			}
+		}
+		return parent + uniqueFileName(fileName, usedLowerCase);
 	}
 
 	/**

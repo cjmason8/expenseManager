@@ -29,6 +29,7 @@ import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoBulkDeleteDto;
 import au.com.mason.expensemanager.dto.PhotoBulkMoveDto;
 import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
+import au.com.mason.expensemanager.dto.PhotoOneDriveShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
@@ -87,6 +88,15 @@ public class PhotosController {
 			+ (request == null ? null : request.getFolderName()));
 		PhotoUploadJobDto job = photoService.importFromGoogleShare(request);
 		LOGGER.info("leaving PhotosController importFromGoogleShare - " + job.getId());
+		return job;
+	}
+
+	@PostMapping(value = "/photos/jobs/from-onedrive-share", produces = "application/json", consumes = "application/json")
+	PhotoUploadJobDto importFromOneDriveShare(@RequestBody PhotoOneDriveShareImportDto request) throws Exception {
+		LOGGER.info("entering PhotosController importFromOneDriveShare - folder="
+			+ (request == null ? null : request.getFolderName()));
+		PhotoUploadJobDto job = photoService.importFromOneDriveShare(request);
+		LOGGER.info("leaving PhotosController importFromOneDriveShare - " + job.getId());
 		return job;
 	}
 
