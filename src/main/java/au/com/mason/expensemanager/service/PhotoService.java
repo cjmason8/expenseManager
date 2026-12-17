@@ -1202,6 +1202,140 @@ public class PhotoService {
 	}
 
 	/**
+	 * Moves photos/videos into an existing top-level album, or creates the album
+	 * when {@code targetFolderName} does not exist yet.
+	 */
+	public int moveMediaBulk(List<UUID> ids, String targetFolderName) throws Exception {
+		if (ids == null || ids.isEmpty()) {
+			return 0;
+		}
+		String requested = StringUtils.trimToNull(targetFolderName);
+		if (requested == null) {
+			throw new IllegalArgumentException("targetFolderName is required");
+		}
+		if (requested.contains("/") || requested.contains("\\")) {
+			throw new IllegalArgumentException("targetFolderName must be a top-level album name");
+		}
+		ensurePhotosRoot();
+
+		Document destAlbum = documentDao.getFolder(PHOTOS_ROOT, requested);
+		if (destAlbum == null || !destAlbum.isFolder()) {
+			destAlbum = documentService.createPhotosDirectory(PHOTOS_ROOT, requested, null);
+		}
+		String destParent = folderFullPath(destAlbum);
+		Set<String> sourceAlbumNames = new LinkedHashSet<>();
+		int moved = 0;
+		for (UUID id : ids) {
+			if (id == null) {
+				continue;
+			}
+			try {
+				Document document = requirePhotosMedia(id);
+				String sourceParent = S3Keys.toUiFolderPath(document.getFolderPath());
+				String sourceTop = topLevelAlbumNameFromParent(sourceParent);
+				if (sourceTop != null) {
+					sourceAlbumNames.add(sourceTop);
+				}
+				if (destParent.equals(sourceParent)) {
+					continue;
+				}
+				String fileName = uniqueMediaFileNameInFolder(destParent, document.getFileName(), document.getId());
+				moveMediaToFolder(document, destParent, fileName);
+				moved++;
+			} catch (IllegalArgumentException | IllegalStateException e) {
+				LOGGER.warn("Skipping bulk move for {}: {}", id, e.getMessage());
+			}
+		}
+		refreshAlbumFolderDates(destAlbum.getFileName());
+		for (String sourceAlbum : sourceAlbumNames) {
+			if (!sourceAlbum.equalsIgnoreCase(destAlbum.getFileName())) {
+				refreshAlbumFolderDates(sourceAlbum);
+			}
+		}
+		LOGGER.info("Moved {} photo media item(s) into album {}", moved, destAlbum.getFileName());
+		return moved;
+	}
+
+	private static String topLevelAlbumNameFromParent(String parentFolderPath) {
+		String parent = S3Keys.toUiFolderPath(parentFolderPath);
+		if (parent == null || !parent.startsWith(PHOTOS_ROOT + "/")) {
+			return null;
+		}
+		String rest = parent.substring(PHOTOS_ROOT.length() + 1);
+		int slash = rest.indexOf('/');
+		return slash < 0 ? rest : rest.substring(0, slash);
+	}
+
+	private String uniqueMediaFileNameInFolder(String parentFolderPath, String fileName, UUID ignoreId) {
+		String baseName = GooglePhotosShareClient.sanitizeFileName(fileName);
+		if (!mediaFileNameTaken(parentFolderPath, baseName, ignoreId)) {
+			return baseName;
+		}
+		int dot = baseName.lastIndexOf('.');
+		String stem = dot > 0 ? baseName.substring(0, dot) : baseName;
+		String ext = dot > 0 ? baseName.substring(dot) : "";
+		for (int i = 2; i < 10_000; i++) {
+			String candidate = stem + " (" + i + ")" + ext;
+			if (!mediaFileNameTaken(parentFolderPath, candidate, ignoreId)) {
+				return candidate;
+			}
+		}
+		return stem + "-" + UUID.randomUUID() + ext;
+	}
+
+	private boolean mediaFileNameTaken(String parentFolderPath, String fileName, UUID ignoreId) {
+		Document existing = findExistingMedia(parentFolderPath, fileName);
+		if (existing == null) {
+			return false;
+		}
+		return ignoreId == null || !ignoreId.equals(existing.getId());
+	}
+
+	private void moveMediaToFolder(Document document, String destParent, String fileName) {
+		String oldKey = resolveMediaSourceKey(document);
+		String oldLogicalKey = document.getFilePath();
+		String oldThumb = ImageThumbnails.thumbnailKey(oldLogicalKey);
+		String oldPreview = ImageThumbnails.previewKey(oldLogicalKey);
+		String oldPlayback = VideoPlaybacks.isMovFileName(document.getFileName())
+			? VideoPlaybacks.playbackKey(oldLogicalKey)
+			: null;
+
+		document.setFileName(fileName);
+		document.setFolderPath(destParent);
+		String newKey = document.getFilePath();
+		s3Service.moveObject(oldKey, newKey);
+		moveObjectIfPresent(oldThumb, ImageThumbnails.thumbnailKey(newKey));
+		moveObjectIfPresent(oldPreview, ImageThumbnails.previewKey(newKey));
+		if (oldPlayback != null) {
+			moveObjectIfPresent(oldPlayback, VideoPlaybacks.playbackKey(newKey));
+		}
+		documentService.updateDocument(document);
+	}
+
+	private String resolveMediaSourceKey(Document document) {
+		String idKey = document.getFilePath();
+		if (s3Service.objectExists(idKey)) {
+			return idKey;
+		}
+		String legacyKey = S3Keys.join(S3Keys.toBucketPrefix(document.getFolderPath()), document.getFileName());
+		if (s3Service.objectExists(legacyKey)) {
+			return legacyKey;
+		}
+		throw new IllegalStateException(
+			"S3 object not found for document " + document.getId() + " (tried " + idKey + " and " + legacyKey + ")");
+	}
+
+	private void moveObjectIfPresent(String sourceKey, String destinationKey) {
+		if (StringUtils.isBlank(sourceKey) || StringUtils.isBlank(destinationKey) || sourceKey.equals(destinationKey)) {
+			return;
+		}
+		if (!s3Service.objectExists(sourceKey)) {
+			return;
+		}
+		s3Service.moveObject(sourceKey, destinationKey);
+	}
+
+	/**
 	 * Deletes a photos folder, every document under it, S3 objects (including
 	 * thumbnails), and the folder itself.
 	 */

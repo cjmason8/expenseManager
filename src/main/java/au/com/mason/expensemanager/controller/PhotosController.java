@@ -27,6 +27,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 import au.com.mason.expensemanager.domain.Document;
 import au.com.mason.expensemanager.dto.DocumentDto;
 import au.com.mason.expensemanager.dto.PhotoBulkDeleteDto;
+import au.com.mason.expensemanager.dto.PhotoBulkMoveDto;
 import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
@@ -187,6 +188,16 @@ public class PhotosController {
 		int deleted = photoService.deleteMediaBulk(ids);
 		LOGGER.info("leaving PhotosController deletePhotos - deleted=" + deleted);
 		return "{\"result\":\"ok\",\"deleted\":" + deleted + "}";
+	}
+
+	@PostMapping(value = "/photos/move", produces = "application/json", consumes = "application/json")
+	String movePhotos(@RequestBody PhotoBulkMoveDto request) throws Exception {
+		List<UUID> ids = request == null || request.getIds() == null ? List.of() : request.getIds();
+		String targetFolderName = request == null ? null : request.getTargetFolderName();
+		LOGGER.info("entering PhotosController movePhotos - count=" + ids.size() + ", target=" + targetFolderName);
+		int moved = photoService.moveMediaBulk(ids, targetFolderName);
+		LOGGER.info("leaving PhotosController movePhotos - moved=" + moved);
+		return "{\"result\":\"ok\",\"moved\":" + moved + "}";
 	}
 
 	@GetMapping(value = "/photos/{id}/thumbnail")
