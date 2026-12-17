@@ -78,6 +78,8 @@ public class DocumentService {
 				String newBucketKey = S3Keys.join(S3Keys.toBucketPrefix(parentFolderPath), newName);
 				s3Service.renamePrefix(oldBucketKey, newBucketKey);
 				renameFolderPathsInDatabase(parentFolderPath, oldName, newName);
+				// Avoid re-triggering rename on a later metadata-only update.
+				document.setOriginalFileName(null);
 			}
 		}
 

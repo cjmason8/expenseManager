@@ -85,10 +85,13 @@ public class DocumentDao extends BaseDao<Document> {
 		if (oldPath == null || newPath == null || oldPath.equals(newPath)) {
 			return;
 		}
+		// Match only this folder and its descendants — never sibling names that merely
+		// share a string prefix (e.g. "Camping X" must not rewrite "Camping X Oct
+		// 2026").
 		String sql = "UPDATE documents SET folderPath = REPLACE(folderPath, :oldPath, :newPath) "
-			+ "WHERE folderPath LIKE :oldPrefix";
+			+ "WHERE folderPath = :oldPath OR folderPath LIKE :oldPrefix";
 		entityManager.createNativeQuery(sql).setParameter("oldPath", oldPath).setParameter("newPath", newPath)
-			.setParameter("oldPrefix", oldPath + "%").executeUpdate();
+			.setParameter("oldPrefix", oldPath + "/%").executeUpdate();
 	}
 
 	public void deleteDirectory(String folderPath) {

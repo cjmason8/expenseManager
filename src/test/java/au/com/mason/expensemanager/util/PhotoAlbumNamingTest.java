@@ -17,6 +17,19 @@ class PhotoAlbumNamingTest {
 		assertEquals("Camping Lerderderg", PhotoAlbumNaming.albumBaseName("Camping Lerderderg"));
 		assertEquals("Camping Lerderderg", PhotoAlbumNaming.albumBaseName("Camping Lerderderg May 2026"));
 		assertEquals("Camping Lerderderg", PhotoAlbumNaming.albumBaseName("Camping Lerderderg Oct 2026 (2)"));
+		assertEquals("Camping Lerderderg", PhotoAlbumNaming.albumBaseName("Camping Lerderderg May 2026 Oct 2026"));
+	}
+
+	@Test
+	void doubleMonthYearSuffix_detectedAndRepairedTowardFinalSuffix() {
+		assertTrue(PhotoAlbumNaming.hasDoubleMonthYearSuffix("Camping Lerdergerg May 2026 Oct 2026"));
+		assertFalse(PhotoAlbumNaming.hasDoubleMonthYearSuffix("Camping Lerdergerg Oct 2026"));
+		assertEquals("Camping Lerdergerg May 2026",
+			PhotoAlbumNaming.stripFinalMonthYearSuffix("Camping Lerdergerg May 2026 Oct 2026"));
+		assertEquals("Oct 2026",
+			PhotoAlbumNaming.finalMonthYearSuffix("Camping Lerdergerg May 2026 Oct 2026").orElseThrow());
+		assertEquals("Camping Lerdergerg Oct 2026", PhotoAlbumNaming
+			.withMonthYearSuffix(PhotoAlbumNaming.albumBaseName("Camping Lerdergerg May 2026 Oct 2026"), "Oct 2026"));
 	}
 
 	@Test

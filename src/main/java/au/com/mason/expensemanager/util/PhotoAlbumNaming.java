@@ -26,10 +26,32 @@ public final class PhotoAlbumNaming {
 	}
 
 	/**
-	 * Base album title without a trailing {@code MMM yyyy} (and optional
-	 * {@code (n)}) suffix.
+	 * Base album title without trailing {@code MMM yyyy} (and optional {@code (n)})
+	 * suffixes. Strips repeatedly so corrupted double-dated names like
+	 * {@code Trip May 2026 Oct 2026} collapse to {@code Trip}.
 	 */
 	public static String albumBaseName(String folderName) {
+		String name = StringUtils.trimToEmpty(folderName);
+		if (name.isEmpty()) {
+			return name;
+		}
+		String previous;
+		do {
+			previous = name;
+			Matcher matcher = DATED_SUFFIX.matcher(name);
+			if (matcher.matches()) {
+				name = matcher.group(1).trim();
+			}
+		} while (!name.equals(previous));
+		return name;
+	}
+
+	/**
+	 * Strips only the final {@code MMM yyyy} suffix once (leaves earlier ones).
+	 * Useful when repairing {@code Trip May 2026 Oct 2026} → intended
+	 * {@code Trip Oct 2026}.
+	 */
+	public static String stripFinalMonthYearSuffix(String folderName) {
 		String name = StringUtils.trimToEmpty(folderName);
 		if (name.isEmpty()) {
 			return name;
@@ -39,6 +61,34 @@ public final class PhotoAlbumNaming {
 			return matcher.group(1).trim();
 		}
 		return name;
+	}
+
+	public static Optional<String> finalMonthYearSuffix(String folderName) {
+		String name = StringUtils.trimToEmpty(folderName);
+		if (name.isEmpty()) {
+			return Optional.empty();
+		}
+		Matcher matcher = DATED_SUFFIX.matcher(name);
+		if (!matcher.matches()) {
+			return Optional.empty();
+		}
+		String month = matcher.group(2);
+		String year = matcher.group(3);
+		String normalized = month.substring(0, 1).toUpperCase(Locale.ENGLISH)
+			+ month.substring(1).toLowerCase(Locale.ENGLISH) + " " + year;
+		return Optional.of(normalized);
+	}
+
+	/**
+	 * True when more than one trailing month-year suffix is present (e.g.
+	 * {@code Trip May 2026 Oct 2026}), usually from a path-prefix rename bug.
+	 */
+	public static boolean hasDoubleMonthYearSuffix(String folderName) {
+		String name = StringUtils.trimToEmpty(folderName);
+		if (!hasMonthYearSuffix(name)) {
+			return false;
+		}
+		return hasMonthYearSuffix(stripFinalMonthYearSuffix(name));
 	}
 
 	public static boolean hasMonthYearSuffix(String folderName) {

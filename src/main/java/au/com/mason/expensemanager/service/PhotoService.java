@@ -246,6 +246,7 @@ public class PhotoService {
 	 * in default results and can be opened/edited.
 	 */
 	private void ensureMissingTopLevelAlbumFolders() {
+		repairDoubleDatedAlbumFolderPaths();
 		List<Document> allUnder = documentDao.findUnderFolderPath(PHOTOS_ROOT);
 		Set<String> albumNames = new LinkedHashSet<>();
 		for (Document document : allUnder) {
@@ -271,6 +272,82 @@ public class PhotoService {
 			LOGGER.info("Creating missing photo album folder document for '{}'", albumName);
 			documentService.createPhotosDirectory(PHOTOS_ROOT, albumName, meta == null || meta.isEmpty() ? null : meta);
 			refreshAlbumFolderDates(albumName);
+		}
+	}
+
+	/**
+	 * Repairs media whose parent album name has two month-year suffixes (e.g.
+	 * {@code Trip May 2026 Oct 2026}), caused by folder renames that matched
+	 * sibling album paths as string prefixes. Moves them to {@code Trip Oct 2026}
+	 * (final suffix) and removes the empty double-dated folder document when
+	 * present.
+	 */
+	private void repairDoubleDatedAlbumFolderPaths() {
+		List<Document> allUnder = documentDao.findUnderFolderPath(PHOTOS_ROOT);
+		Map<String, List<Document>> byAlbum = new LinkedHashMap<>();
+		for (Document document : allUnder) {
+			if (document == null || document.isFolder() || !isMediaDocument(document)) {
+				continue;
+			}
+			String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+			if (parent == null || !parent.startsWith(PHOTOS_ROOT + "/")) {
+				continue;
+			}
+			String relative = parent.substring(PHOTOS_ROOT.length() + 1);
+			int slash = relative.indexOf('/');
+			if (slash >= 0) {
+				continue;
+			}
+			if (!PhotoAlbumNaming.hasDoubleMonthYearSuffix(relative)) {
+				continue;
+			}
+			byAlbum.computeIfAbsent(relative, key -> new ArrayList<>()).add(document);
+		}
+		if (byAlbum.isEmpty()) {
+			return;
+		}
+		for (Map.Entry<String, List<Document>> entry : byAlbum.entrySet()) {
+			String badName = entry.getKey();
+			Optional<String> finalSuffix = PhotoAlbumNaming.finalMonthYearSuffix(badName);
+			if (finalSuffix.isEmpty()) {
+				continue;
+			}
+			String correctName = PhotoAlbumNaming.withMonthYearSuffix(PhotoAlbumNaming.albumBaseName(badName),
+				finalSuffix.get());
+			if (correctName.equals(badName)) {
+				continue;
+			}
+			Document destAlbum = documentDao.getFolder(PHOTOS_ROOT, correctName);
+			if (destAlbum == null || !destAlbum.isFolder()) {
+				destAlbum = documentService.createPhotosDirectory(PHOTOS_ROOT, correctName, null);
+			}
+			String destParent = folderFullPath(destAlbum);
+			int repaired = 0;
+			for (Document media : entry.getValue()) {
+				String currentParent = S3Keys.toUiFolderPath(media.getFolderPath());
+				if (destParent.equals(currentParent)) {
+					continue;
+				}
+				media.setFolderPath(destParent);
+				documentService.updateDocument(media);
+				repaired++;
+			}
+			Document badFolder = documentDao.getFolder(PHOTOS_ROOT, badName);
+			if (badFolder != null && badFolder.isFolder()) {
+				List<Document> remaining = documentDao.findUnderFolderPath(folderFullPath(badFolder));
+				boolean empty = remaining.stream().noneMatch(doc -> doc != null && !doc.isFolder());
+				if (empty) {
+					try {
+						documentService.deleteDocument(badFolder);
+						LOGGER.info("Removed empty double-dated album folder '{}'", badName);
+					} catch (Exception e) {
+						LOGGER.warn("Could not delete empty double-dated album folder '{}': {}", badName,
+							e.getMessage());
+					}
+				}
+			}
+			refreshAlbumFolderDates(correctName, false);
+			LOGGER.info("Repaired {} media path(s) from album '{}' → '{}'", repaired, badName, correctName);
 		}
 	}
 
@@ -1246,10 +1323,12 @@ public class PhotoService {
 				LOGGER.warn("Skipping bulk move for {}: {}", id, e.getMessage());
 			}
 		}
-		refreshAlbumFolderDates(destAlbum.getFileName());
+		// Dates only — do not auto-rename albums during move (rename can collide with
+		// sibling dated names and historically corrupted their folderPath values).
+		refreshAlbumFolderDates(destAlbum.getFileName(), false);
 		for (String sourceAlbum : sourceAlbumNames) {
 			if (!sourceAlbum.equalsIgnoreCase(destAlbum.getFileName())) {
-				refreshAlbumFolderDates(sourceAlbum);
+				refreshAlbumFolderDates(sourceAlbum, false);
 			}
 		}
 		LOGGER.info("Moved {} photo media item(s) into album {}", moved, destAlbum.getFileName());
@@ -2064,11 +2143,15 @@ public class PhotoService {
 	}
 
 	/**
-	 * Widen (or set) the top-level album folder's dateFrom/dateTo from contained
-	 * media so the folder timeline always covers photos inside — including after a
-	 * re-upload that would otherwise overwrite a longer historical span.
+	 * Set the top-level album folder's dateFrom/dateTo from contained media so the
+	 * folder timeline matches photos inside (including after move/delete shrinks
+	 * the range).
 	 */
 	private void refreshAlbumFolderDates(String topFolderName) {
+		refreshAlbumFolderDates(topFolderName, true);
+	}
+
+	private void refreshAlbumFolderDates(String topFolderName, boolean refineName) {
 		if (StringUtils.isBlank(topFolderName) || "photos".equals(topFolderName)) {
 			return;
 		}
@@ -2081,16 +2164,14 @@ public class PhotoService {
 		documentService.hydrateDocuments(under);
 		AlbumDateRange covered = albumDateCoverage(under).get(folderFullPath(folder));
 		if (covered == null || (covered.from() == null && covered.to() == null)) {
+			if (refineName) {
+				refineAlbumFolderNameAfterDates(topFolderName);
+			}
 			return;
 		}
+		LocalDate from = covered.from();
+		LocalDate to = covered.to();
 		LocalDate[] existing = PhotoDateMetadata.readDateRange(folder.getMetaData()).orElse(null);
-		LocalDate[] media = new LocalDate[]{covered.from(), covered.to()};
-		Optional<LocalDate[]> united = PhotoDateMetadata.unionRanges(existing, media);
-		if (united.isEmpty()) {
-			return;
-		}
-		LocalDate from = united.get()[0];
-		LocalDate to = united.get()[1];
 		if (existing == null || !from.equals(existing[0]) || !to.equals(existing[1])) {
 			Map<String, Object> meta = folder.getMetaData() == null
 				? new LinkedHashMap<>()
@@ -2101,7 +2182,9 @@ public class PhotoService {
 			documentService.updateDocument(folder);
 			LOGGER.info("Stamped album dates on folder {} from {} to {}", topFolderName, from, to);
 		}
-		refineAlbumFolderNameAfterDates(topFolderName);
+		if (refineName) {
+			refineAlbumFolderNameAfterDates(topFolderName);
+		}
 	}
 
 	private record AlbumDateRange(LocalDate from, LocalDate to) {
