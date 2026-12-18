@@ -1,5 +1,6 @@
 package au.com.mason.expensemanager.mapper;
 
+import org.mapstruct.BeanMapping;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
 
@@ -13,9 +14,12 @@ public interface DocumentMapper extends BaseMapper<Document, DocumentDto> {
 	@Mapping(source = "folder", target = "isFolder")
 	@Mapping(source = "metaData", target = "metaDataChunk", qualifiedByName = "objectMapToJson")
 	@Mapping(source = "archived", target = "isArchived")
+	@Mapping(target = "photoCount", ignore = true)
+	@Mapping(target = "videoCount", ignore = true)
 	DocumentDto entityToDto(Document document);
 
 	@Override
+	@BeanMapping(ignoreUnmappedSourceProperties = {"photoCount", "videoCount"})
 	@Mapping(source = "isFolder", target = "folder")
 	@Mapping(source = "metaDataChunk", target = "metaData", qualifiedByName = "jsonToObjectMap")
 	@Mapping(source = "isArchived", target = "archived")

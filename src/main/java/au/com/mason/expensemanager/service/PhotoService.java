@@ -150,6 +150,7 @@ public class PhotoService {
 
 		List<DocumentDto> folderDtos = matchedFolders.stream().map(this::toDto)
 			.sorted(Comparator.comparing(DocumentDto::getFileName, String.CASE_INSENSITIVE_ORDER)).toList();
+		attachFolderMediaCounts(folderDtos, candidates);
 
 		List<Document> looseMedia = matched.stream().filter(doc -> !doc.isFolder()).filter(this::isMediaDocument)
 			.filter(doc -> !isUnderAnyFolder(doc.getFolderPath(), matchedFolderPaths))
@@ -190,6 +191,7 @@ public class PhotoService {
 		// old trips would otherwise crowd the default view ahead of recent albums).
 		List<Document> top = selectDefaultResults(candidates);
 		List<DocumentDto> folderDtos = top.stream().filter(Document::isFolder).map(this::toDto).toList();
+		attachFolderMediaCounts(folderDtos, allUnder);
 		List<DocumentDto> photoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isImageDocument)
 			.map(this::toDto).toList();
 		List<DocumentDto> videoDtos = top.stream().filter(doc -> !doc.isFolder()).filter(this::isVideoDocument)
@@ -2430,6 +2432,48 @@ public class PhotoService {
 
 	private DocumentDto toDto(Document document) {
 		return documentMapper.entityToDto(document);
+	}
+
+	/**
+	 * Sets {@code photoCount}/{@code videoCount} on folder DTOs from media under
+	 * each folder path (including nested subfolders).
+	 */
+	private void attachFolderMediaCounts(List<DocumentDto> folderDtos, List<Document> documents) {
+		if (folderDtos == null || folderDtos.isEmpty() || documents == null || documents.isEmpty()) {
+			return;
+		}
+		for (DocumentDto folder : folderDtos) {
+			if (folder == null || !folder.getIsFolder()) {
+				continue;
+			}
+			String fullPath = S3Keys.toUiFolderPath(folder.getFolderPath() + "/" + folder.getFileName());
+			if (StringUtils.isBlank(fullPath)) {
+				folder.setPhotoCount(0);
+				folder.setVideoCount(0);
+				continue;
+			}
+			int photos = 0;
+			int videos = 0;
+			for (Document document : documents) {
+				if (document == null || document.isFolder() || !isMediaDocument(document)) {
+					continue;
+				}
+				String parent = S3Keys.toUiFolderPath(document.getFolderPath());
+				if (parent == null) {
+					continue;
+				}
+				if (!parent.equals(fullPath) && !parent.startsWith(fullPath + "/")) {
+					continue;
+				}
+				if (isImageDocument(document)) {
+					photos++;
+				} else if (isVideoDocument(document)) {
+					videos++;
+				}
+			}
+			folder.setPhotoCount(photos);
+			folder.setVideoCount(videos);
+		}
 	}
 
 	private boolean isImageDocument(Document document) {

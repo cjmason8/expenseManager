@@ -17,6 +17,10 @@ public class DocumentDto implements Comparator<DocumentDto>, Comparable<Document
 	private String metaDataChunk;
 	private String folderPath;
 	private boolean isArchived;
+	/** Image count under this folder (photos API only; null when not computed). */
+	private Integer photoCount;
+	/** Video count under this folder (photos API only; null when not computed). */
+	private Integer videoCount;
 
 	public UUID getId() {
 		return id;
@@ -72,6 +76,22 @@ public class DocumentDto implements Comparator<DocumentDto>, Comparable<Document
 
 	public void setIsArchived(boolean isArchived) {
 		this.isArchived = isArchived;
+	}
+
+	public Integer getPhotoCount() {
+		return photoCount;
+	}
+
+	public void setPhotoCount(Integer photoCount) {
+		this.photoCount = photoCount;
+	}
+
+	public Integer getVideoCount() {
+		return videoCount;
+	}
+
+	public void setVideoCount(Integer videoCount) {
+		this.videoCount = videoCount;
 	}
 
 	public String getFilePath() {
