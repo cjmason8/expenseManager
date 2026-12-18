@@ -566,13 +566,7 @@ public class PhotoService {
 		PhotoUploadJobCreateDto create = new PhotoUploadJobCreateDto();
 		create.setMetaDataChunk(request.getMetaDataChunk());
 		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
-		if (request.isMergeIntoExisting()) {
-			folderName = requireExistingAlbumFolder(rawFolderName);
-		} else {
-			String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(rawFolderName);
-			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
-			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
-		}
+		folderName = resolveShareImportFolder(rawFolderName, request.isMergeIntoExisting(), uploadMeta);
 		// Always target the resolved folder so createUploadJob does not allocate again
 		// (which would desync Google download paths from the job manifest).
 		create.setTargetFolderName(folderName);
@@ -628,13 +622,7 @@ public class PhotoService {
 		PhotoUploadJobCreateDto create = new PhotoUploadJobCreateDto();
 		create.setMetaDataChunk(request.getMetaDataChunk());
 		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
-		if (request.isMergeIntoExisting()) {
-			folderName = requireExistingAlbumFolder(rawFolderName);
-		} else {
-			String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(rawFolderName);
-			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
-			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
-		}
+		folderName = resolveShareImportFolder(rawFolderName, request.isMergeIntoExisting(), uploadMeta);
 		create.setTargetFolderName(folderName);
 		List<String> relativePaths = probes.stream().map(probe -> folderName + "/" + probe.relativePath()).toList();
 		create.setRelativePaths(relativePaths);
@@ -1205,6 +1193,30 @@ public class PhotoService {
 	}
 
 	/**
+	 * Picks the destination album for a Google/OneDrive share import.
+	 * <p>
+	 * Slash-named albums (e.g. {@code Japan/Singapore/Hong Kong 2025}) always fold
+	 * into their path-safe form when that exact folder exists — otherwise sanitize
+	 * + Part allocation creates a second lookalike album.
+	 */
+	private String resolveShareImportFolder(String rawFolderName, boolean mergeIntoExisting,
+		Map<String, Object> uploadMeta) {
+		String raw = StringUtils.trimToEmpty(rawFolderName);
+		Document exact = documentDao.getFolder(PHOTOS_ROOT, raw);
+		boolean slashNamed = raw.contains("/") || raw.contains("\\");
+		if (mergeIntoExisting || (exact != null && exact.isFolder() && slashNamed)) {
+			if (exact != null && exact.isFolder() && slashNamed && !mergeIntoExisting) {
+				LOGGER.info("Merging share import into slash-named album '{}' (path-safe fold)", raw);
+			}
+			return requireExistingAlbumFolder(raw);
+		}
+		String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(raw);
+		String folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
+		documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
+		return folderName;
+	}
+
+	/**
 	 * Resolves an existing top-level album by exact name or slash/space variant,
 	 * renaming to a path-safe fileName when needed so relative paths stay flat.
 	 */
@@ -1244,7 +1256,9 @@ public class PhotoService {
 
 	/**
 	 * Album fileNames may contain {@code /} (Google titles). Those break
-	 * relative-path splitting, so rename to the space form before upload.
+	 * relative-path splitting, so rename to the space form before upload. If the
+	 * path-safe name already belongs to another album, import into that album
+	 * instead of creating a second copy.
 	 */
 	private String ensurePathSafeTopLevelAlbumName(Document album) {
 		String name = album.getFileName();
@@ -1252,6 +1266,11 @@ public class PhotoService {
 			return name;
 		}
 		String safe = PhotoAlbumNaming.pathSafeAlbumName(name);
+		Document conflict = documentDao.getFolder(PHOTOS_ROOT, safe);
+		if (conflict != null && conflict.isFolder() && !conflict.getId().equals(album.getId())) {
+			LOGGER.info("Path-safe album '{}' already exists; using it instead of renaming '{}'", safe, name);
+			return safe;
+		}
 		String unique = uniqueTopLevelAlbumName(safe, album.getId());
 		if (!unique.equals(name)) {
 			LOGGER.info("Renaming album '{}' → '{}' for path-safe upload", name, unique);
