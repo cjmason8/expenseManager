@@ -112,12 +112,16 @@ class PhotoAlbumNamingTest {
 	@Test
 	void tripYearFamily_detectsPartsWhenPlainNameGone() {
 		String plain = "Japan/Singapore/Hong Kong 2025";
+		String pathSafe = "Japan Singapore Hong Kong 2025";
 		String part1 = PhotoAlbumNaming.withPartSuffix(plain, 1);
 		String part2 = PhotoAlbumNaming.withPartSuffix(plain, 2);
 
-		assertEquals("Japan/Singapore/Hong Kong 2025 - Part 1", part1);
-		assertEquals("Japan/Singapore/Hong Kong 2025 - Part 2", part2);
+		assertEquals("Japan Singapore Hong Kong 2025 - Part 1", part1);
+		assertEquals("Japan Singapore Hong Kong 2025 - Part 2", part2);
+		assertEquals(pathSafe, PhotoAlbumNaming.pathSafeAlbumName(plain));
+		assertEquals(pathSafe, PhotoAlbumNaming.normalizeAlbumKey(plain));
 		assertTrue(PhotoAlbumNaming.isTripYearAlbum(plain));
+		assertTrue(PhotoAlbumNaming.sameAlbumFamily(plain, pathSafe));
 		assertTrue(PhotoAlbumNaming.sameAlbumFamily(plain, part1));
 		assertTrue(PhotoAlbumNaming.sameAlbumFamily(plain, part2));
 		assertTrue(PhotoAlbumNaming.sameAlbumFamily(part1, part2));
@@ -128,6 +132,6 @@ class PhotoAlbumNamingTest {
 			nextPart = Math.max(nextPart, PhotoAlbumNaming.partNumber(existing).orElse(0) + 1);
 		}
 		assertEquals(3, nextPart);
-		assertEquals("Japan/Singapore/Hong Kong 2025 - Part 3", PhotoAlbumNaming.withPartSuffix(plain, nextPart));
+		assertEquals("Japan Singapore Hong Kong 2025 - Part 3", PhotoAlbumNaming.withPartSuffix(plain, nextPart));
 	}
 }

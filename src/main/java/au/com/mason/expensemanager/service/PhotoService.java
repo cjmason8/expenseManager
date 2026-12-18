@@ -475,13 +475,11 @@ public class PhotoService {
 		String targetFolderName = StringUtils.trimToNull(request.getTargetFolderName());
 		Map<String, Object> uploadMeta = parseMetaDataChunk(request.getMetaDataChunk());
 		if (targetFolderName != null) {
-			if (targetFolderName.contains("/") || targetFolderName.contains("\\")) {
-				throw new IllegalArgumentException("targetFolderName must be a top-level album name");
-			}
-			Document target = documentDao.getFolder(PHOTOS_ROOT, targetFolderName);
+			Document target = findTopLevelAlbumFolder(targetFolderName);
 			if (target == null || !target.isFolder()) {
 				throw new IllegalArgumentException("Album folder not found: " + targetFolderName);
 			}
+			targetFolderName = ensurePathSafeTopLevelAlbumName(target);
 			paths = remapPathsIntoFolder(paths, targetFolderName);
 		} else {
 			String derived = deriveJobFolderName(paths);
@@ -543,7 +541,7 @@ public class PhotoService {
 		if (request == null || StringUtils.isBlank(request.getShareUrl())) {
 			throw new IllegalArgumentException("Google Photos share URL is required");
 		}
-		String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
+		String rawFolderName = StringUtils.trimToEmpty(request.getFolderName());
 		ensurePhotosRoot();
 
 		GooglePhotosShareClient.ShareAlbum album = GooglePhotosShareClient.listAlbum(request.getShareUrl());
@@ -569,12 +567,9 @@ public class PhotoService {
 		create.setMetaDataChunk(request.getMetaDataChunk());
 		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
 		if (request.isMergeIntoExisting()) {
-			Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, requestedFolder);
-			if (existingAlbum == null || !existingAlbum.isFolder()) {
-				throw new IllegalArgumentException("Album folder not found: " + requestedFolder);
-			}
-			folderName = requestedFolder;
+			folderName = requireExistingAlbumFolder(rawFolderName);
 		} else {
+			String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(rawFolderName);
 			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
 			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
 		}
@@ -605,7 +600,7 @@ public class PhotoService {
 		if (request == null || StringUtils.isBlank(request.getShareUrl())) {
 			throw new IllegalArgumentException("OneDrive share URL is required");
 		}
-		String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(request.getFolderName());
+		String rawFolderName = StringUtils.trimToEmpty(request.getFolderName());
 		ensurePhotosRoot();
 
 		OneDriveShareClient.ShareFolder share = OneDriveShareClient.listShare(request.getShareUrl());
@@ -634,12 +629,9 @@ public class PhotoService {
 		create.setMetaDataChunk(request.getMetaDataChunk());
 		create.setApplyFolderFromToPhotos(request.isApplyFolderFromToPhotos());
 		if (request.isMergeIntoExisting()) {
-			Document existingAlbum = documentDao.getFolder(PHOTOS_ROOT, requestedFolder);
-			if (existingAlbum == null || !existingAlbum.isFolder()) {
-				throw new IllegalArgumentException("Album folder not found: " + requestedFolder);
-			}
-			folderName = requestedFolder;
+			folderName = requireExistingAlbumFolder(rawFolderName);
 		} else {
+			String requestedFolder = GooglePhotosShareClient.sanitizeFolderName(rawFolderName);
 			folderName = allocateDisambiguatedAlbumFolder(requestedFolder, uploadMeta);
 			documentService.createPhotosDirectory(PHOTOS_ROOT, folderName, uploadMeta);
 		}
@@ -1162,7 +1154,7 @@ public class PhotoService {
 		if (requestedName.isEmpty()) {
 			throw new IllegalArgumentException("Album folder name is required");
 		}
-		String base = PhotoAlbumNaming.albumBaseName(requestedName);
+		String base = PhotoAlbumNaming.normalizeAlbumKey(requestedName);
 		if (PhotoAlbumNaming.isTripYearAlbum(base)) {
 			return allocateTripYearAlbumFolder(base);
 		}
@@ -1171,12 +1163,13 @@ public class PhotoService {
 
 	/**
 	 * Trip + year disambiguation: first album keeps the plain name; further uploads
-	 * promote the plain folder to Part 1 and take the next free Part N.
+	 * promote the plain folder to Part 1 and take the next free Part N. Slash and
+	 * space title variants are one family; new Part names are always path-safe.
 	 */
 	private String allocateTripYearAlbumFolder(String tripYearBase) {
-		String base = PhotoAlbumNaming.albumBaseName(tripYearBase);
+		String base = PhotoAlbumNaming.normalizeAlbumKey(tripYearBase);
 		List<Document> family = listAlbumFamily(base);
-		Document plain = family.stream().filter(doc -> base.equalsIgnoreCase(doc.getFileName())).findFirst()
+		Document plain = family.stream().filter(doc -> isPlainAlbumMember(doc.getFileName(), base)).findFirst()
 			.orElse(null);
 
 		if (family.isEmpty()) {
@@ -1203,22 +1196,90 @@ public class PhotoService {
 		return uniqueTripPartAlbumName(base, nextPart, null);
 	}
 
+	private static boolean isPlainAlbumMember(String folderName, String normalizedBase) {
+		if (StringUtils.isBlank(folderName) || PhotoAlbumNaming.hasPartSuffix(folderName)
+			|| PhotoAlbumNaming.hasMonthYearSuffix(folderName)) {
+			return false;
+		}
+		return PhotoAlbumNaming.normalizeAlbumKey(folderName).equalsIgnoreCase(normalizedBase);
+	}
+
+	/**
+	 * Resolves an existing top-level album by exact name or slash/space variant,
+	 * renaming to a path-safe fileName when needed so relative paths stay flat.
+	 */
+	private String requireExistingAlbumFolder(String requested) {
+		Document existingAlbum = findTopLevelAlbumFolder(requested);
+		if (existingAlbum == null || !existingAlbum.isFolder()) {
+			throw new IllegalArgumentException("Album folder not found: " + requested);
+		}
+		return ensurePathSafeTopLevelAlbumName(existingAlbum);
+	}
+
+	private Document findTopLevelAlbumFolder(String requested) {
+		String raw = StringUtils.trimToEmpty(requested);
+		if (raw.isEmpty()) {
+			return null;
+		}
+		Document exact = documentDao.getFolder(PHOTOS_ROOT, raw);
+		if (exact != null && exact.isFolder()) {
+			return exact;
+		}
+		String pathSafe = PhotoAlbumNaming.pathSafeAlbumName(raw);
+		if (!pathSafe.equals(raw)) {
+			Document sanitized = documentDao.getFolder(PHOTOS_ROOT, pathSafe);
+			if (sanitized != null && sanitized.isFolder()) {
+				return sanitized;
+			}
+		}
+		String key = PhotoAlbumNaming.normalizeAlbumKey(raw);
+		for (Document doc : listAlbumFamily(key)) {
+			if (doc.getFileName() != null
+				&& PhotoAlbumNaming.pathSafeAlbumName(doc.getFileName()).equalsIgnoreCase(pathSafe)) {
+				return doc;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Album fileNames may contain {@code /} (Google titles). Those break
+	 * relative-path splitting, so rename to the space form before upload.
+	 */
+	private String ensurePathSafeTopLevelAlbumName(Document album) {
+		String name = album.getFileName();
+		if (StringUtils.isBlank(name) || (!name.contains("/") && !name.contains("\\"))) {
+			return name;
+		}
+		String safe = PhotoAlbumNaming.pathSafeAlbumName(name);
+		String unique = uniqueTopLevelAlbumName(safe, album.getId());
+		if (!unique.equals(name)) {
+			LOGGER.info("Renaming album '{}' → '{}' for path-safe upload", name, unique);
+			album.setOriginalFileName(name);
+			album.setFileName(unique);
+			documentService.updateDocument(album);
+		}
+		return unique;
+	}
+
 	private String allocateMonthYearAlbumFolder(String requestedName, String base, Map<String, Object> incomingMeta) {
-		List<Document> family = listAlbumFamily(base);
-		Document plain = family.stream().filter(doc -> base.equalsIgnoreCase(doc.getFileName())).findFirst()
-			.orElse(null);
-		boolean familyHasDatedSibling = family.stream().anyMatch(doc -> !base.equalsIgnoreCase(doc.getFileName()));
+		String normalizedBase = PhotoAlbumNaming.normalizeAlbumKey(base);
+		List<Document> family = listAlbumFamily(normalizedBase);
+		Document plain = family.stream().filter(doc -> isPlainAlbumMember(doc.getFileName(), normalizedBase))
+			.findFirst().orElse(null);
+		boolean familyHasDatedSibling = family.stream()
+			.anyMatch(doc -> !isPlainAlbumMember(doc.getFileName(), normalizedBase));
 
 		if (plain == null && !familyHasDatedSibling && !PhotoAlbumNaming.hasMonthYearSuffix(requestedName)
 			&& !PhotoAlbumNaming.hasPartSuffix(requestedName)) {
-			return uniqueTopLevelAlbumName(requestedName);
+			return uniqueTopLevelAlbumName(PhotoAlbumNaming.pathSafeAlbumName(requestedName));
 		}
 
 		if (plain != null) {
 			documentService.hydrateDocument(plain);
 			String existingSuffix = PhotoAlbumNaming.monthYearSuffix(plain.getMetaData()).orElse("Undated");
-			String renamed = uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(base, existingSuffix),
-				plain.getId());
+			String renamed = uniqueTopLevelAlbumName(
+				PhotoAlbumNaming.withMonthYearSuffix(normalizedBase, existingSuffix), plain.getId());
 			if (!renamed.equals(plain.getFileName())) {
 				LOGGER.info("Renaming album folder '{}' → '{}' before new upload", plain.getFileName(), renamed);
 				plain.setOriginalFileName(plain.getFileName());
@@ -1228,14 +1289,14 @@ public class PhotoService {
 		}
 
 		if (PhotoAlbumNaming.hasMonthYearSuffix(requestedName)) {
-			return uniqueTopLevelAlbumName(requestedName);
+			return uniqueTopLevelAlbumName(PhotoAlbumNaming.pathSafeAlbumName(requestedName));
 		}
 		Optional<String> newSuffix = PhotoAlbumNaming.monthYearSuffix(incomingMeta);
 		if (newSuffix.isEmpty()) {
 			// Plain name is free after rename; keep it until media dates are stamped.
-			return uniqueTopLevelAlbumName(base);
+			return uniqueTopLevelAlbumName(normalizedBase);
 		}
-		return uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(base, newSuffix.get()));
+		return uniqueTopLevelAlbumName(PhotoAlbumNaming.withMonthYearSuffix(normalizedBase, newSuffix.get()));
 	}
 
 	/**
@@ -1280,7 +1341,7 @@ public class PhotoService {
 	}
 
 	private String uniqueTripPartAlbumName(String tripYearBase, int startPart, UUID ignoreId) {
-		String base = PhotoAlbumNaming.albumBaseName(tripYearBase);
+		String base = PhotoAlbumNaming.normalizeAlbumKey(tripYearBase);
 		int part = Math.max(1, startPart);
 		for (int i = 0; i < 10_000; i++) {
 			String candidate = PhotoAlbumNaming.withPartSuffix(base, part + i);
@@ -1292,7 +1353,7 @@ public class PhotoService {
 	}
 
 	private List<Document> listAlbumFamily(String baseName) {
-		String base = PhotoAlbumNaming.albumBaseName(baseName);
+		String base = PhotoAlbumNaming.normalizeAlbumKey(baseName);
 		List<Document> rootItems = documentDao.getAll(PHOTOS_ROOT, false);
 		List<Document> family = new ArrayList<>();
 		for (Document doc : rootItems) {

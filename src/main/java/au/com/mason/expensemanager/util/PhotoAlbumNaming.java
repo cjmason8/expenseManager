@@ -137,12 +137,30 @@ public final class PhotoAlbumNaming {
 	}
 
 	/**
+	 * Collapses {@code /} and {@code \} to spaces so Google-style titles like
+	 * {@code Japan/Singapore/Hong Kong 2025} match the path-safe form
+	 * {@code Japan Singapore Hong Kong 2025}. Does not strip Part / month-year
+	 * suffixes.
+	 */
+	public static String pathSafeAlbumName(String folderName) {
+		return StringUtils.trimToEmpty(folderName).replace('\\', ' ').replace('/', ' ').replaceAll("\\s+", " ").trim();
+	}
+
+	/**
+	 * Family key: path-safe {@link #albumBaseName} (Part / month-year stripped,
+	 * slashes normalized). Use for matching related albums.
+	 */
+	public static String normalizeAlbumKey(String folderName) {
+		return pathSafeAlbumName(albumBaseName(folderName));
+	}
+
+	/**
 	 * True when the album family is a trip title that already includes a year (e.g.
 	 * {@code Asia 2025}, {@code Tonga Fiji New Zealand 2015 - Part 1}), so
 	 * disambiguation should use Part numbers instead of month-year suffixes.
 	 */
 	public static boolean isTripYearAlbum(String folderName) {
-		String base = albumBaseName(folderName);
+		String base = normalizeAlbumKey(folderName);
 		if (StringUtils.isBlank(base) || hasMonthYearSuffix(base)) {
 			return false;
 		}
@@ -174,7 +192,7 @@ public final class PhotoAlbumNaming {
 	}
 
 	public static String withMonthYearSuffix(String baseName, String monthYear) {
-		String base = albumBaseName(baseName);
+		String base = normalizeAlbumKey(baseName);
 		String suffix = StringUtils.trimToNull(monthYear);
 		if (suffix == null) {
 			suffix = "Undated";
@@ -190,7 +208,7 @@ public final class PhotoAlbumNaming {
 	 * {@code >= 1}.
 	 */
 	public static String withPartSuffix(String baseName, int partNumber) {
-		String base = albumBaseName(baseName);
+		String base = normalizeAlbumKey(baseName);
 		int part = Math.max(1, partNumber);
 		if (StringUtils.isBlank(base)) {
 			return "Part " + part;
@@ -200,12 +218,13 @@ public final class PhotoAlbumNaming {
 
 	/**
 	 * True when {@code folderName} is the same album family as {@code baseName}
-	 * (exact base, base + month-year, or base + Part N).
+	 * (exact base, base + month-year, or base + Part N). Slash and space variants
+	 * of the same title are treated as one family.
 	 */
 	public static boolean sameAlbumFamily(String folderName, String baseName) {
 		if (StringUtils.isBlank(folderName) || StringUtils.isBlank(baseName)) {
 			return false;
 		}
-		return albumBaseName(folderName).equalsIgnoreCase(albumBaseName(baseName));
+		return normalizeAlbumKey(folderName).equalsIgnoreCase(normalizeAlbumKey(baseName));
 	}
 }
