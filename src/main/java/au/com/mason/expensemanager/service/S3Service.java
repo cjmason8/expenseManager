@@ -1,6 +1,7 @@
 package au.com.mason.expensemanager.service;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -15,8 +16,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.core.sync.ResponseTransformer;
+import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -37,6 +40,13 @@ public class S3Service {
 
 	private static final Logger LOGGER = LogManager.getLogger(S3Service.class);
 
+	/** Overall Put/Get budget including retries — prevents indefinite hangs. */
+	private static final Duration API_CALL_TIMEOUT = Duration.ofMinutes(10);
+	/** Per-attempt budget for a single HTTP exchange. */
+	private static final Duration API_CALL_ATTEMPT_TIMEOUT = Duration.ofMinutes(5);
+	private static final Duration HTTP_CONNECTION_TIMEOUT = Duration.ofSeconds(10);
+	private static final Duration HTTP_SOCKET_TIMEOUT = Duration.ofMinutes(5);
+
 	private final S3Client s3Client;
 	private final String bucket;
 
@@ -50,7 +60,11 @@ public class S3Service {
 		this.bucket = bucket.trim();
 
 		var builder = S3Client.builder().region(Region.of(region.trim()))
-			.credentialsProvider(awsSecretsService.getCredentialsProvider());
+			.credentialsProvider(awsSecretsService.getCredentialsProvider())
+			.overrideConfiguration(ClientOverrideConfiguration.builder().apiCallTimeout(API_CALL_TIMEOUT)
+				.apiCallAttemptTimeout(API_CALL_ATTEMPT_TIMEOUT).build())
+			.httpClientBuilder(ApacheHttpClient.builder().connectionTimeout(HTTP_CONNECTION_TIMEOUT)
+				.socketTimeout(HTTP_SOCKET_TIMEOUT));
 
 		if (StringUtils.isNotBlank(endpointOverride)) {
 			builder.endpointOverride(URI.create(endpointOverride.trim()));
@@ -58,7 +72,8 @@ public class S3Service {
 		}
 
 		this.s3Client = builder.build();
-		LOGGER.info("S3 client initialized for bucket {} in region {}", this.bucket, region);
+		LOGGER.info("S3 client initialized for bucket {} in region {} (apiCallTimeout={}, attemptTimeout={})",
+			this.bucket, region, API_CALL_TIMEOUT, API_CALL_ATTEMPT_TIMEOUT);
 	}
 
 	public byte[] getObjectAsBytes(String key) {
@@ -255,13 +270,23 @@ public class S3Service {
 
 	public void putObject(String objectKey, byte[] data, String contentType) {
 		String key = normalizeKey(objectKey);
+		long started = System.currentTimeMillis();
+		int size = data == null ? 0 : data.length;
 		try {
 			ensureFolderMarkersForKey(key);
 			String resolvedContentType = StringUtils.isNotBlank(contentType) ? contentType : "application/octet-stream";
 			s3Client.putObject(PutObjectRequest.builder().bucket(bucket).key(key).contentType(resolvedContentType)
-				.contentLength((long) data.length).build(), RequestBody.fromBytes(data));
+				.contentLength((long) size).build(), RequestBody.fromBytes(data));
+			LOGGER.info("S3 PutObject ok s3://{}/{} bytes={} durationMs={}", bucket, key, size,
+				System.currentTimeMillis() - started);
 		} catch (S3Exception e) {
+			LOGGER.warn("S3 PutObject failed s3://{}/{} bytes={} durationMs={}", bucket, key, size,
+				System.currentTimeMillis() - started);
 			throw s3Failure("PutObject(upload)", key, e);
+		} catch (RuntimeException e) {
+			LOGGER.warn("S3 PutObject failed s3://{}/{} bytes={} durationMs={}: {}", bucket, key, size,
+				System.currentTimeMillis() - started, e.toString());
+			throw e;
 		}
 	}
 

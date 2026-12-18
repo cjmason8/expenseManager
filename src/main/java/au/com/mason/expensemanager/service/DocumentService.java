@@ -113,8 +113,13 @@ public class DocumentService {
 
 		Document saved = documentDao.create(document);
 		persistMetadata(saved);
-		s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parentFolderPath), saved.getId(), bytes,
-			file.getContentType());
+		try {
+			s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parentFolderPath), saved.getId(), bytes,
+				file.getContentType());
+		} catch (RuntimeException e) {
+			rollbackCreatedDocument(saved);
+			throw e;
+		}
 		saved.setOriginalFileName(originalName);
 		hydrateDocument(saved);
 		return saved;
@@ -155,10 +160,35 @@ public class DocumentService {
 
 		Document saved = documentDao.create(document);
 		persistMetadata(saved);
-		s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parent), saved.getId(), bytes, contentType);
+		try {
+			s3Service.putObjectWithFolders(S3Keys.toBucketPrefix(parent), saved.getId(), bytes, contentType);
+		} catch (RuntimeException e) {
+			rollbackCreatedDocument(saved);
+			throw e;
+		}
 		saved.setOriginalFileName(originalName);
 		hydrateDocument(saved);
 		return saved;
+	}
+
+	/**
+	 * Removes a DB row (+ metadata) created before an S3 put that failed or timed
+	 * out, so imports do not leave orphan documents without object bytes.
+	 */
+	private void rollbackCreatedDocument(Document saved) {
+		if (saved == null || saved.getId() == null) {
+			return;
+		}
+		try {
+			entityMetadataService.deleteForEntity(EntityMetadataType.DOCUMENT, saved.getId().toString());
+		} catch (Exception e) {
+			LOGGER.warn("Failed deleting metadata while rolling back document {}", saved.getId(), e);
+		}
+		try {
+			documentDao.deleteById(saved.getId());
+		} catch (Exception e) {
+			LOGGER.warn("Failed deleting document {} after S3 put failure — orphan row may remain", saved.getId(), e);
+		}
 	}
 
 	public Document createPhotosDirectory(String parentFolderPath, String folderName, Map<String, Object> metaData) {

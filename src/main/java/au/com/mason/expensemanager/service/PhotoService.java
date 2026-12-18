@@ -668,12 +668,13 @@ public class PhotoService {
 			Map<String, Object> uploadMeta = parseMetaDataChunk(job.getMetaDataChunk());
 			boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
 			boolean hasFolderPaths = true;
+			int index = 0;
+			int total = probesByPath.size();
 
 			for (Map.Entry<String, OneDriveShareClient.MediaProbe> entry : probesByPath.entrySet()) {
-				job = photoUploadJobDao.getById(jobId);
-				if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
-					LOGGER.info("Stopping OneDrive import for job {} (status={})", jobId,
-						job == null ? "missing" : job.getStatus());
+				index++;
+				if (!isJobStillInProgress(jobId)) {
+					LOGGER.info("Stopping OneDrive import for job {} before file {}/{}", jobId, index, total);
 					return;
 				}
 				String relativePath = entry.getKey();
@@ -682,21 +683,23 @@ public class PhotoService {
 					|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
 					continue;
 				}
+				long started = System.currentTimeMillis();
+				LOGGER.info("OneDrive import file {}/{} job={} path={}", index, total, jobId, relativePath);
 				try {
 					OneDriveShareClient.DownloadedMedia media = OneDriveShareClient.download(entry.getValue());
+					LOGGER.info("OneDrive downloaded file {}/{} job={} path={} bytes={}", index, total, jobId,
+						relativePath, media.bytes() == null ? 0 : media.bytes().length);
 					commitJobMedia(jobFile, relativePath, media.fileName(), media.bytes(), media.contentType(),
 						uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
-					markJobFileUploaded(job, jobFile);
+					if (!recordShareImportSuccess(jobId, jobFile, relativePath, started)) {
+						return;
+					}
 				} catch (Exception e) {
-					LOGGER.warn("Failed OneDrive import file {} for job {}", relativePath, jobId, e);
-					markJobFileFailed(job, jobFile, e.getMessage());
-				}
-				refreshJobCompletion(job);
-				photoUploadJobDao.update(job);
-				try {
-					refreshAlbumFolderDates(job.getFolderName());
-				} catch (Exception e) {
-					LOGGER.warn("Failed refreshing album dates during OneDrive import job " + jobId, e);
+					LOGGER.warn("Failed OneDrive import file {}/{} job={} path={} durationMs={}", index, total, jobId,
+						relativePath, System.currentTimeMillis() - started, e);
+					if (!recordShareImportFailure(jobId, jobFile, e.getMessage())) {
+						return;
+					}
 				}
 			}
 		} catch (Exception e) {
@@ -715,12 +718,13 @@ public class PhotoService {
 			Map<String, Object> uploadMeta = parseMetaDataChunk(job.getMetaDataChunk());
 			boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
 			boolean hasFolderPaths = true;
+			int index = 0;
+			int total = probesByPath.size();
 
 			for (Map.Entry<String, GooglePhotosShareClient.MediaProbe> entry : probesByPath.entrySet()) {
-				job = photoUploadJobDao.getById(jobId);
-				if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
-					LOGGER.info("Stopping Google Photos import for job {} (status={})", jobId,
-						job == null ? "missing" : job.getStatus());
+				index++;
+				if (!isJobStillInProgress(jobId)) {
+					LOGGER.info("Stopping Google Photos import for job {} before file {}/{}", jobId, index, total);
 					return;
 				}
 				String relativePath = entry.getKey();
@@ -729,27 +733,85 @@ public class PhotoService {
 					|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
 					continue;
 				}
+				long started = System.currentTimeMillis();
+				LOGGER.info("Google Photos import file {}/{} job={} path={}", index, total, jobId, relativePath);
 				try {
 					GooglePhotosShareClient.DownloadedMedia media = GooglePhotosShareClient.download(entry.getValue());
+					LOGGER.info("Google Photos downloaded file {}/{} job={} path={} bytes={}", index, total, jobId,
+						relativePath, media.bytes() == null ? 0 : media.bytes().length);
 					commitJobMedia(jobFile, relativePath, media.fileName(), media.bytes(), media.contentType(),
 						uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
-					markJobFileUploaded(job, jobFile);
+					if (!recordShareImportSuccess(jobId, jobFile, relativePath, started)) {
+						return;
+					}
 				} catch (Exception e) {
-					LOGGER.warn("Failed Google Photos import file {} for job {}", relativePath, jobId, e);
-					markJobFileFailed(job, jobFile, e.getMessage());
-				}
-				refreshJobCompletion(job);
-				photoUploadJobDao.update(job);
-				try {
-					refreshAlbumFolderDates(job.getFolderName());
-				} catch (Exception e) {
-					LOGGER.warn("Failed refreshing album dates during Google import job " + jobId, e);
+					LOGGER.warn("Failed Google Photos import file {}/{} job={} path={} durationMs={}", index, total,
+						jobId, relativePath, System.currentTimeMillis() - started, e);
+					if (!recordShareImportFailure(jobId, jobFile, e.getMessage())) {
+						return;
+					}
 				}
 			}
 		} catch (Exception e) {
 			LOGGER.warn("Google Photos import worker failed for job " + jobId, e);
 		} finally {
 			finalizeShareImport(jobId, "Google Photos");
+		}
+	}
+
+	private boolean isJobStillInProgress(UUID jobId) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		return job != null && job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS;
+	}
+
+	/**
+	 * Reloads the job after a (possibly long) commit so a concurrent cancel is not
+	 * overwritten by a stale in-memory {@code IN_PROGRESS} status. Returns false
+	 * when the worker should stop.
+	 */
+	private boolean recordShareImportSuccess(UUID jobId, PhotoUploadJobFile jobFile, String relativePath,
+		long startedMs) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			return false;
+		}
+		PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, jobFile.getRelativePath());
+		if (fresh == null) {
+			fresh = jobFile;
+		}
+		if (StringUtils.isNotBlank(jobFile.getFileName()) && !jobFile.getFileName().equals(fresh.getFileName())) {
+			fresh.setFileName(jobFile.getFileName());
+		}
+		markJobFileUploaded(job, fresh);
+		LOGGER.info("Committed share import file job={} path={} durationMs={} status={}", jobId, relativePath,
+			System.currentTimeMillis() - startedMs, job.getStatus());
+		persistShareImportJobProgress(job);
+		return job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS;
+	}
+
+	private boolean recordShareImportFailure(UUID jobId, PhotoUploadJobFile jobFile, String message) {
+		PhotoUploadJob job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			return false;
+		}
+		PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, jobFile.getRelativePath());
+		if (fresh == null) {
+			fresh = jobFile;
+		}
+		markJobFileFailed(job, fresh, message);
+		persistShareImportJobProgress(job);
+		return job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS;
+	}
+
+	private void persistShareImportJobProgress(PhotoUploadJob job) {
+		if (job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
+			refreshJobCompletion(job);
+		}
+		photoUploadJobDao.update(job);
+		try {
+			refreshAlbumFolderDates(job.getFolderName());
+		} catch (Exception e) {
+			LOGGER.warn("Failed refreshing album dates during share import job " + job.getId(), e);
 		}
 	}
 
@@ -842,6 +904,12 @@ public class PhotoService {
 		boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
 
 		for (int i = 0; i < files.size(); i++) {
+			job = photoUploadJobDao.getById(jobId);
+			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+				LOGGER.info("Stopping multipart upload for job {} (status={})", jobId,
+					job == null ? "missing" : job.getStatus());
+				break;
+			}
 			MultipartFile file = files.get(i);
 			if (file == null || file.isEmpty()) {
 				continue;
@@ -857,10 +925,14 @@ public class PhotoService {
 				LOGGER.warn("Ignoring file not in job manifest: {} job={}", relativePath, jobId);
 				continue;
 			}
-			if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
+			if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED
+				|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
 				continue;
 			}
 
+			long started = System.currentTimeMillis();
+			LOGGER.info("Multipart upload file {}/{} job={} path={} bytes={}", i + 1, files.size(), jobId, relativePath,
+				file.getSize());
 			try {
 				validateMedia(file);
 				String originalFileName = file.getOriginalFilename();
@@ -869,14 +941,33 @@ public class PhotoService {
 				}
 				commitJobMedia(jobFile, relativePath, originalFileName, file.getBytes(), file.getContentType(),
 					uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
-				markJobFileUploaded(job, jobFile);
+				job = photoUploadJobDao.getById(jobId);
+				if (job == null) {
+					break;
+				}
+				PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+				markJobFileUploaded(job, fresh == null ? jobFile : fresh);
+				LOGGER.info("Committed multipart upload file job={} path={} durationMs={}", jobId, relativePath,
+					System.currentTimeMillis() - started);
 			} catch (Exception e) {
-				LOGGER.warn("Failed to upload job file {} for job {}", relativePath, jobId, e);
-				markJobFileFailed(job, jobFile, e.getMessage());
+				LOGGER.warn("Failed to upload job file {} for job {} durationMs={}", relativePath, jobId,
+					System.currentTimeMillis() - started, e);
+				job = photoUploadJobDao.getById(jobId);
+				if (job == null) {
+					break;
+				}
+				PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+				markJobFileFailed(job, fresh == null ? jobFile : fresh, e.getMessage());
 			}
 		}
 
-		refreshJobCompletion(job);
+		job = photoUploadJobDao.getById(jobId);
+		if (job == null) {
+			throw new IllegalArgumentException("Upload job not found");
+		}
+		if (job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
+			refreshJobCompletion(job);
+		}
 		photoUploadJobDao.update(job);
 		refreshAlbumFolderDates(job.getFolderName());
 		return toJobDto(job, true);
@@ -978,12 +1069,15 @@ public class PhotoService {
 		if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED) {
 			return;
 		}
-		boolean wasFailed = jobFile.getStatus() == PhotoUploadJobFileStatus.FAILED;
+		// Cancel moves PENDING → CANCELLED and bumps failedCount; if the in-flight
+		// put later succeeds, treat that as uploaded and unwind the failed count.
+		boolean unwindFailedCount = jobFile.getStatus() == PhotoUploadJobFileStatus.FAILED
+			|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED;
 		jobFile.setStatus(PhotoUploadJobFileStatus.UPLOADED);
 		jobFile.setErrorMessage(null);
 		photoUploadJobFileDao.update(jobFile);
 		job.setUploadedCount(job.getUploadedCount() + 1);
-		if (wasFailed) {
+		if (unwindFailedCount) {
 			job.setFailedCount(Math.max(0, job.getFailedCount() - 1));
 		}
 	}
