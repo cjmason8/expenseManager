@@ -1055,10 +1055,13 @@ public class PhotoService {
 	}
 
 	/**
-	 * Picks a top-level album folder name for a new upload. When {@code requested}
-	 * collides with an existing plain album (or dated siblings in the same family),
-	 * the existing plain folder is renamed with its month-year and the new album
-	 * gets a month-year suffix from {@code incomingMeta}.
+	 * Picks a top-level album folder name for a new upload.
+	 * <p>
+	 * Trip + year albums ({@code Asia 2025}): on collision, rename the plain album
+	 * to {@code - Part 1} and allocate {@code - Part 2}, {@code - Part 3}, …
+	 * <p>
+	 * Other albums (e.g. Camping): existing plain folder gets a month-year suffix
+	 * and the new album gets a month-year suffix from {@code incomingMeta}.
 	 */
 	String allocateDisambiguatedAlbumFolder(String requested, Map<String, Object> incomingMeta) {
 		String requestedName = StringUtils.trimToEmpty(requested);
@@ -1066,12 +1069,54 @@ public class PhotoService {
 			throw new IllegalArgumentException("Album folder name is required");
 		}
 		String base = PhotoAlbumNaming.albumBaseName(requestedName);
+		if (PhotoAlbumNaming.isTripYearAlbum(base)) {
+			return allocateTripYearAlbumFolder(base);
+		}
+		return allocateMonthYearAlbumFolder(requestedName, base, incomingMeta);
+	}
+
+	/**
+	 * Trip + year disambiguation: first album keeps the plain name; further uploads
+	 * promote the plain folder to Part 1 and take the next free Part N.
+	 */
+	private String allocateTripYearAlbumFolder(String tripYearBase) {
+		String base = PhotoAlbumNaming.albumBaseName(tripYearBase);
+		List<Document> family = listAlbumFamily(base);
+		Document plain = family.stream().filter(doc -> base.equalsIgnoreCase(doc.getFileName())).findFirst()
+			.orElse(null);
+
+		if (family.isEmpty()) {
+			return uniqueTopLevelAlbumName(base);
+		}
+
+		if (plain != null) {
+			String renamed = uniqueTripPartAlbumName(base, 1, plain.getId());
+			if (!renamed.equals(plain.getFileName())) {
+				LOGGER.info("Renaming trip album '{}' → '{}' before new upload", plain.getFileName(), renamed);
+				plain.setOriginalFileName(plain.getFileName());
+				plain.setFileName(renamed);
+				documentService.updateDocument(plain);
+			}
+		}
+
+		int nextPart = 1;
+		for (Document doc : listAlbumFamily(base)) {
+			Optional<Integer> part = PhotoAlbumNaming.partNumber(doc.getFileName());
+			if (part.isPresent()) {
+				nextPart = Math.max(nextPart, part.get() + 1);
+			}
+		}
+		return uniqueTripPartAlbumName(base, nextPart, null);
+	}
+
+	private String allocateMonthYearAlbumFolder(String requestedName, String base, Map<String, Object> incomingMeta) {
 		List<Document> family = listAlbumFamily(base);
 		Document plain = family.stream().filter(doc -> base.equalsIgnoreCase(doc.getFileName())).findFirst()
 			.orElse(null);
 		boolean familyHasDatedSibling = family.stream().anyMatch(doc -> !base.equalsIgnoreCase(doc.getFileName()));
 
-		if (plain == null && !familyHasDatedSibling && !PhotoAlbumNaming.hasMonthYearSuffix(requestedName)) {
+		if (plain == null && !familyHasDatedSibling && !PhotoAlbumNaming.hasMonthYearSuffix(requestedName)
+			&& !PhotoAlbumNaming.hasPartSuffix(requestedName)) {
 			return uniqueTopLevelAlbumName(requestedName);
 		}
 
@@ -1101,10 +1146,12 @@ public class PhotoService {
 
 	/**
 	 * After album dates are known, rename a plain family member so it carries a
-	 * month-year suffix when related dated albums already exist.
+	 * month-year suffix when related dated albums already exist. Trip + year albums
+	 * use Part numbers instead and are left alone here.
 	 */
 	void refineAlbumFolderNameAfterDates(String folderName) {
-		if (StringUtils.isBlank(folderName) || PhotoAlbumNaming.hasMonthYearSuffix(folderName)) {
+		if (StringUtils.isBlank(folderName) || PhotoAlbumNaming.hasMonthYearSuffix(folderName)
+			|| PhotoAlbumNaming.isTripYearAlbum(folderName) || PhotoAlbumNaming.hasPartSuffix(folderName)) {
 			return;
 		}
 		Document folder = documentDao.getFolder(PHOTOS_ROOT, folderName);
@@ -1136,6 +1183,18 @@ public class PhotoService {
 			job.setFolderName(renamed);
 			photoUploadJobDao.update(job);
 		}
+	}
+
+	private String uniqueTripPartAlbumName(String tripYearBase, int startPart, UUID ignoreId) {
+		String base = PhotoAlbumNaming.albumBaseName(tripYearBase);
+		int part = Math.max(1, startPart);
+		for (int i = 0; i < 10_000; i++) {
+			String candidate = PhotoAlbumNaming.withPartSuffix(base, part + i);
+			if (!albumNameTaken(candidate, ignoreId)) {
+				return candidate;
+			}
+		}
+		return PhotoAlbumNaming.withPartSuffix(base, part) + " (" + UUID.randomUUID() + ")";
 	}
 
 	private List<Document> listAlbumFamily(String baseName) {

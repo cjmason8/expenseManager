@@ -11,9 +11,14 @@ import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * Disambiguates top-level photo album folder names with a month-year suffix
- * when the same trip name already exists (e.g. {@code Camping Lerderderg} →
- * {@code Camping Lerderderg May 2026} / {@code Camping Lerderderg Oct 2026}).
+ * Disambiguates top-level photo album folder names.
+ * <ul>
+ * <li>Camping-style / place albums: month-year suffix (e.g.
+ * {@code Camping Lerderderg} → {@code Camping Lerderderg May 2026} /
+ * {@code Camping Lerderderg Oct 2026}).</li>
+ * <li>Trip + year albums: part numbers (e.g. {@code Asia 2025} →
+ * {@code Asia 2025 - Part 1} / {@code Asia 2025 - Part 2}).</li>
+ * </ul>
  */
 public final class PhotoAlbumNaming {
 
@@ -21,14 +26,21 @@ public final class PhotoAlbumNaming {
 	private static final Pattern DATED_SUFFIX = Pattern.compile(
 		"^(.*)\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+(\\d{4})(?:\\s+\\((\\d+)\\))?$",
 		Pattern.CASE_INSENSITIVE);
+	/** {@code Asia 2025 - Part 1}, {@code ... Part1}, en/em dashes. */
+	private static final Pattern PART_SUFFIX = Pattern.compile("^(.*?)\\s*[-–—]?\\s*Part\\s*(\\d+)$",
+		Pattern.CASE_INSENSITIVE);
+	/** Trip title ending in a calendar year, e.g. {@code Asia 2025}. */
+	private static final Pattern TRIP_YEAR = Pattern.compile("^(.+?)\\s+(\\d{4})$");
+	private static final Pattern MONTH_TOKEN = Pattern.compile("^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$",
+		Pattern.CASE_INSENSITIVE);
 
 	private PhotoAlbumNaming() {
 	}
 
 	/**
-	 * Base album title without trailing {@code MMM yyyy} (and optional {@code (n)})
-	 * suffixes. Strips repeatedly so corrupted double-dated names like
-	 * {@code Trip May 2026 Oct 2026} collapse to {@code Trip}.
+	 * Base album title without trailing part numbers or {@code MMM yyyy} (and
+	 * optional {@code (n)}) suffixes. Strips repeatedly so corrupted double-dated
+	 * names like {@code Trip May 2026 Oct 2026} collapse to {@code Trip}.
 	 */
 	public static String albumBaseName(String folderName) {
 		String name = StringUtils.trimToEmpty(folderName);
@@ -38,9 +50,14 @@ public final class PhotoAlbumNaming {
 		String previous;
 		do {
 			previous = name;
-			Matcher matcher = DATED_SUFFIX.matcher(name);
-			if (matcher.matches()) {
-				name = matcher.group(1).trim();
+			Matcher part = PART_SUFFIX.matcher(name);
+			if (part.matches()) {
+				name = part.group(1).trim();
+				continue;
+			}
+			Matcher dated = DATED_SUFFIX.matcher(name);
+			if (dated.matches()) {
+				name = dated.group(1).trim();
 			}
 		} while (!name.equals(previous));
 		return name;
@@ -95,6 +112,50 @@ public final class PhotoAlbumNaming {
 		return StringUtils.isNotBlank(folderName) && DATED_SUFFIX.matcher(folderName.trim()).matches();
 	}
 
+	public static boolean hasPartSuffix(String folderName) {
+		return StringUtils.isNotBlank(folderName) && PART_SUFFIX.matcher(folderName.trim()).matches();
+	}
+
+	/**
+	 * Part number from a {@code - Part N} suffix, or empty when absent.
+	 */
+	public static Optional<Integer> partNumber(String folderName) {
+		String name = StringUtils.trimToEmpty(folderName);
+		if (name.isEmpty()) {
+			return Optional.empty();
+		}
+		Matcher matcher = PART_SUFFIX.matcher(name);
+		if (!matcher.matches()) {
+			return Optional.empty();
+		}
+		try {
+			int part = Integer.parseInt(matcher.group(2));
+			return part > 0 ? Optional.of(part) : Optional.empty();
+		} catch (NumberFormatException ignored) {
+			return Optional.empty();
+		}
+	}
+
+	/**
+	 * True when the album family is a trip title that already includes a year (e.g.
+	 * {@code Asia 2025}, {@code Tonga Fiji New Zealand 2015 - Part 1}), so
+	 * disambiguation should use Part numbers instead of month-year suffixes.
+	 */
+	public static boolean isTripYearAlbum(String folderName) {
+		String base = albumBaseName(folderName);
+		if (StringUtils.isBlank(base) || hasMonthYearSuffix(base)) {
+			return false;
+		}
+		Matcher matcher = TRIP_YEAR.matcher(base);
+		if (!matcher.matches()) {
+			return false;
+		}
+		String beforeYear = matcher.group(1).trim();
+		int lastSpace = beforeYear.lastIndexOf(' ');
+		String lastToken = lastSpace < 0 ? beforeYear : beforeYear.substring(lastSpace + 1);
+		return !MONTH_TOKEN.matcher(lastToken).matches();
+	}
+
 	/**
 	 * {@code May 2026}-style label from folder/upload metadata (uses the range
 	 * start month).
@@ -125,8 +186,21 @@ public final class PhotoAlbumNaming {
 	}
 
 	/**
+	 * {@code Asia 2025 - Part 1}-style label. {@code partNumber} must be
+	 * {@code >= 1}.
+	 */
+	public static String withPartSuffix(String baseName, int partNumber) {
+		String base = albumBaseName(baseName);
+		int part = Math.max(1, partNumber);
+		if (StringUtils.isBlank(base)) {
+			return "Part " + part;
+		}
+		return base + " - Part " + part;
+	}
+
+	/**
 	 * True when {@code folderName} is the same album family as {@code baseName}
-	 * (exact base or base + month-year suffix).
+	 * (exact base, base + month-year, or base + Part N).
 	 */
 	public static boolean sameAlbumFamily(String folderName, String baseName) {
 		if (StringUtils.isBlank(folderName) || StringUtils.isBlank(baseName)) {
