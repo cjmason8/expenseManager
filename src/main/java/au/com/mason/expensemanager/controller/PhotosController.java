@@ -183,6 +183,14 @@ public class PhotosController {
 		return "{\"result\":\"ok\"}";
 	}
 
+	@PutMapping(value = "/photos/{id}", produces = "application/json", consumes = "application/json")
+	DocumentDto updatePhoto(@PathVariable UUID id, @RequestBody DocumentDto photo) throws Exception {
+		LOGGER.info("entering PhotosController updatePhoto - " + id);
+		DocumentDto updated = photoService.updateMedia(id, photo.getMetaDataChunk());
+		LOGGER.info("leaving PhotosController updatePhoto - " + id);
+		return updated;
+	}
+
 	@DeleteMapping(value = "/photos/{id}", produces = "application/json")
 	String deletePhoto(@PathVariable UUID id) throws Exception {
 		LOGGER.info("entering PhotosController deletePhoto - " + id);

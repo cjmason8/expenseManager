@@ -1589,6 +1589,25 @@ public class PhotoService {
 	}
 
 	/**
+	 * Updates place/name/people/dates/other metadata on a single photo or video.
+	 */
+	public DocumentDto updateMedia(UUID mediaId, String metaDataChunk) throws Exception {
+		Document document = requirePhotosMedia(mediaId);
+		Map<String, Object> metaData = parseMetaDataChunk(metaDataChunk);
+		document.setMetaData(metaData == null ? new LinkedHashMap<>() : metaData);
+		Document saved = documentService.updateDocument(document);
+		String parentAlbum = topLevelAlbumNameFromParent(saved.getFolderPath());
+		if (StringUtils.isNotBlank(parentAlbum)) {
+			try {
+				refreshAlbumFolderDates(parentAlbum, false);
+			} catch (Exception e) {
+				LOGGER.warn("Failed refreshing album dates after media update " + mediaId, e);
+			}
+		}
+		return toDto(saved);
+	}
+
+	/**
 	 * Deletes a single photo or video under the photos root, including its
 	 * generated thumbnail when present.
 	 */
