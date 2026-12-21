@@ -40,4 +40,17 @@ public class PhotoUploadJobDao extends BaseDao<PhotoUploadJob> {
 		List<PhotoUploadJob> results = query.getResultList();
 		return results.isEmpty() ? null : results.get(0);
 	}
+
+	public boolean hasInProgressForFolder(String folderName) {
+		if (folderName == null || folderName.isBlank()) {
+			return false;
+		}
+		TypedQuery<Long> query = entityManager.createQuery(
+			"SELECT COUNT(j) FROM PhotoUploadJob j WHERE j.folderName = :folderName AND j.status = :status",
+			Long.class);
+		query.setParameter("folderName", folderName);
+		query.setParameter("status", PhotoUploadJobStatus.IN_PROGRESS);
+		Long count = query.getSingleResult();
+		return count != null && count > 0;
+	}
 }

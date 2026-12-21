@@ -2515,7 +2515,7 @@ public class PhotoService {
 		AlbumDateRange covered = albumDateCoverage(under).get(folderFullPath(folder));
 		if (covered == null || (covered.from() == null && covered.to() == null)) {
 			if (refineName) {
-				refineAlbumFolderNameAfterDates(topFolderName);
+				refineAlbumFolderNameAfterDatesIfIdle(topFolderName);
 			}
 			return;
 		}
@@ -2533,8 +2533,21 @@ public class PhotoService {
 			LOGGER.info("Stamped album dates on folder {} from {} to {}", topFolderName, from, to);
 		}
 		if (refineName) {
-			refineAlbumFolderNameAfterDates(topFolderName);
+			refineAlbumFolderNameAfterDatesIfIdle(topFolderName);
 		}
+	}
+
+	/**
+	 * Month-year rename must wait until the upload job finishes. Renaming
+	 * mid-import leaves later files writing to the old path and recreates a plain
+	 * folder.
+	 */
+	private void refineAlbumFolderNameAfterDatesIfIdle(String folderName) {
+		if (photoUploadJobDao.hasInProgressForFolder(folderName)) {
+			LOGGER.info("Deferring album rename for '{}' until the upload job finishes", folderName);
+			return;
+		}
+		refineAlbumFolderNameAfterDates(folderName);
 	}
 
 	private record AlbumDateRange(LocalDate from, LocalDate to) {
