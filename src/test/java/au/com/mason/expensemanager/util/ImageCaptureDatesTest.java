@@ -21,12 +21,30 @@ class ImageCaptureDatesTest {
 	void parseExifDate_readsCalendarDay() {
 		assertEquals(Optional.of(LocalDate.of(2012, 11, 13)), ImageCaptureDates.parseExifDate("2012:11:13 14:22:01"));
 		assertEquals(Optional.empty(), ImageCaptureDates.parseExifDate("not-a-date"));
+		assertEquals(Optional.empty(), ImageCaptureDates.parseExifDate("0000:00:00 00:00:00"));
+		assertEquals(Optional.empty(), ImageCaptureDates.parseExifDate("0000:01:01 00:00:00"));
 	}
 
 	@Test
 	void readCaptureDate_emptyBytes() {
 		assertEquals(Optional.empty(), ImageCaptureDates.readCaptureDate(new byte[0]));
 		assertEquals(Optional.empty(), ImageCaptureDates.readCaptureDate(null));
+	}
+
+	@Test
+	void readDateFromFileName_readsCameraStyleDay() {
+		assertEquals(Optional.of(LocalDate.of(2019, 10, 5)),
+			ImageCaptureDates.readDateFromFileName("20191005_162129.jpg"));
+		assertEquals(Optional.of(LocalDate.of(2015, 2, 8)),
+			ImageCaptureDates.readDateFromFileName("Spike/20150208_085821.jpg"));
+		assertEquals(Optional.empty(), ImageCaptureDates.readDateFromFileName("1000002.jpg"));
+		assertEquals(Optional.empty(), ImageCaptureDates.readDateFromFileName("DSC06929.JPG"));
+	}
+
+	@Test
+	void readCaptureDate_fallsBackToFileNameWhenExifMissing() {
+		assertEquals(Optional.of(LocalDate.of(2019, 10, 5)),
+			ImageCaptureDates.readCaptureDate(new byte[]{1, 2, 3}, "20191005_162129.jpg"));
 	}
 
 	@Test

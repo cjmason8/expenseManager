@@ -379,6 +379,7 @@ public class PhotoService {
 		}
 
 		List<DocumentDto> uploaded = new ArrayList<>();
+		Set<String> parentFolderPaths = new LinkedHashSet<>();
 		for (int i = 0; i < files.size(); i++) {
 			MultipartFile file = files.get(i);
 			if (file == null || file.isEmpty()) {
@@ -389,6 +390,7 @@ public class PhotoService {
 			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
 			ensureIntermediateFolders(relativePath);
 			String parentFolderPath = resolveParentFolderPath(relativePath);
+			parentFolderPaths.add(parentFolderPath);
 			String originalFileName = file.getOriginalFilename();
 
 			Document existing = findExistingMedia(parentFolderPath, originalFileName);
@@ -399,7 +401,8 @@ public class PhotoService {
 				continue;
 			}
 
-			byte[] bytes = file.getBytes();
+			byte[] originalBytes = file.getBytes();
+			byte[] bytes = originalBytes;
 			String contentType = file.getContentType();
 			String fileName = originalFileName;
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
@@ -424,7 +427,8 @@ public class PhotoService {
 				}
 			}
 
-			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes, applyFolderFromToPhotos);
+			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, originalBytes, originalFileName,
+				applyFolderFromToPhotos);
 			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
 				fileMeta);
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
@@ -438,6 +442,7 @@ public class PhotoService {
 		if (uploaded.isEmpty()) {
 			throw new IllegalArgumentException("At least one photo or video file is required");
 		}
+		refreshAlbumDatesForParents(parentFolderPaths);
 		return uploaded;
 	}
 
@@ -882,75 +887,80 @@ public class PhotoService {
 		boolean hasFolderPaths = relativePaths != null
 			&& relativePaths.stream().anyMatch(path -> path != null && path.contains("/"));
 		boolean applyFolderFromToPhotos = job.isApplyFolderFromToPhotos();
+		String albumFolderName = job.getFolderName();
 
-		for (int i = 0; i < files.size(); i++) {
+		try {
+			for (int i = 0; i < files.size(); i++) {
+				job = photoUploadJobDao.getById(jobId);
+				if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
+					LOGGER.info("Stopping multipart upload for job {} (status={})", jobId,
+						job == null ? "missing" : job.getStatus());
+					break;
+				}
+				MultipartFile file = files.get(i);
+				if (file == null || file.isEmpty()) {
+					continue;
+				}
+				String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
+				if (StringUtils.isBlank(relativePath)) {
+					relativePath = file.getOriginalFilename();
+				}
+				relativePath = relativePath.replace('\\', '/').replaceAll("^/+", "");
+
+				PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+				if (jobFile == null) {
+					LOGGER.warn("Ignoring file not in job manifest: {} job={}", relativePath, jobId);
+					continue;
+				}
+				if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED
+					|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
+					continue;
+				}
+
+				long started = System.currentTimeMillis();
+				LOGGER.info("Multipart upload file {}/{} job={} path={} bytes={}", i + 1, files.size(), jobId,
+					relativePath, file.getSize());
+				try {
+					validateMedia(file);
+					String originalFileName = file.getOriginalFilename();
+					if (StringUtils.isBlank(originalFileName)) {
+						originalFileName = jobFile.getFileName();
+					}
+					commitJobMedia(jobFile, relativePath, originalFileName, file.getBytes(), file.getContentType(),
+						uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
+					job = photoUploadJobDao.getById(jobId);
+					if (job == null) {
+						break;
+					}
+					PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+					markJobFileUploaded(job, fresh == null ? jobFile : fresh);
+					LOGGER.info("Committed multipart upload file job={} path={} durationMs={}", jobId, relativePath,
+						System.currentTimeMillis() - started);
+				} catch (Exception e) {
+					LOGGER.warn("Failed to upload job file {} for job {} durationMs={}", relativePath, jobId,
+						System.currentTimeMillis() - started, e);
+					job = photoUploadJobDao.getById(jobId);
+					if (job == null) {
+						break;
+					}
+					PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
+					markJobFileFailed(job, fresh == null ? jobFile : fresh, e.getMessage());
+				}
+			}
+
 			job = photoUploadJobDao.getById(jobId);
-			if (job == null || job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
-				LOGGER.info("Stopping multipart upload for job {} (status={})", jobId,
-					job == null ? "missing" : job.getStatus());
-				break;
+			if (job == null) {
+				throw new IllegalArgumentException("Upload job not found");
 			}
-			MultipartFile file = files.get(i);
-			if (file == null || file.isEmpty()) {
-				continue;
+			if (job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
+				refreshJobCompletion(job);
 			}
-			String relativePath = relativePaths != null && i < relativePaths.size() ? relativePaths.get(i) : null;
-			if (StringUtils.isBlank(relativePath)) {
-				relativePath = file.getOriginalFilename();
-			}
-			relativePath = relativePath.replace('\\', '/').replaceAll("^/+", "");
-
-			PhotoUploadJobFile jobFile = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
-			if (jobFile == null) {
-				LOGGER.warn("Ignoring file not in job manifest: {} job={}", relativePath, jobId);
-				continue;
-			}
-			if (jobFile.getStatus() == PhotoUploadJobFileStatus.UPLOADED
-				|| jobFile.getStatus() == PhotoUploadJobFileStatus.CANCELLED) {
-				continue;
-			}
-
-			long started = System.currentTimeMillis();
-			LOGGER.info("Multipart upload file {}/{} job={} path={} bytes={}", i + 1, files.size(), jobId, relativePath,
-				file.getSize());
-			try {
-				validateMedia(file);
-				String originalFileName = file.getOriginalFilename();
-				if (StringUtils.isBlank(originalFileName)) {
-					originalFileName = jobFile.getFileName();
-				}
-				commitJobMedia(jobFile, relativePath, originalFileName, file.getBytes(), file.getContentType(),
-					uploadMeta, hasFolderPaths, applyFolderFromToPhotos);
-				job = photoUploadJobDao.getById(jobId);
-				if (job == null) {
-					break;
-				}
-				PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
-				markJobFileUploaded(job, fresh == null ? jobFile : fresh);
-				LOGGER.info("Committed multipart upload file job={} path={} durationMs={}", jobId, relativePath,
-					System.currentTimeMillis() - started);
-			} catch (Exception e) {
-				LOGGER.warn("Failed to upload job file {} for job {} durationMs={}", relativePath, jobId,
-					System.currentTimeMillis() - started, e);
-				job = photoUploadJobDao.getById(jobId);
-				if (job == null) {
-					break;
-				}
-				PhotoUploadJobFile fresh = photoUploadJobFileDao.findByJobIdAndRelativePath(jobId, relativePath);
-				markJobFileFailed(job, fresh == null ? jobFile : fresh, e.getMessage());
-			}
+			photoUploadJobDao.update(job);
+			albumFolderName = job.getFolderName();
+			return toJobDto(job, true);
+		} finally {
+			refreshAlbumFolderDatesQuietly(albumFolderName, true);
 		}
-
-		job = photoUploadJobDao.getById(jobId);
-		if (job == null) {
-			throw new IllegalArgumentException("Upload job not found");
-		}
-		if (job.getStatus() == PhotoUploadJobStatus.IN_PROGRESS) {
-			refreshJobCompletion(job);
-		}
-		photoUploadJobDao.update(job);
-		refreshAlbumFolderDates(job.getFolderName());
-		return toJobDto(job, true);
 	}
 
 	private void commitJobMedia(PhotoUploadJobFile jobFile, String relativePath, String originalFileName,
@@ -983,7 +993,8 @@ public class PhotoService {
 		}
 
 		if (existing == null) {
-			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, bytes, applyFolderFromToPhotos);
+			Map<String, Object> fileMeta = buildFileMeta(uploadMeta, hasFolderPaths, sourceBytes, originalFileName,
+				applyFolderFromToPhotos);
 			Document saved = documentService.createPhotoInFolder(parentFolderPath, fileName, bytes, contentType,
 				fileMeta);
 			if (ImageThumbnails.isAllowedImage(contentType, fileName)) {
@@ -1031,6 +1042,7 @@ public class PhotoService {
 		job.setFailedCount(job.getFailedCount() + pending.size());
 		job.setStatus(PhotoUploadJobStatus.CANCELLED);
 		photoUploadJobDao.update(job);
+		refreshAlbumFolderDatesQuietly(job.getFolderName(), true);
 		return toJobDto(job, true);
 	}
 
@@ -1596,14 +1608,7 @@ public class PhotoService {
 		Map<String, Object> metaData = parseMetaDataChunk(metaDataChunk);
 		document.setMetaData(metaData == null ? new LinkedHashMap<>() : metaData);
 		Document saved = documentService.updateDocument(document);
-		String parentAlbum = topLevelAlbumNameFromParent(saved.getFolderPath());
-		if (StringUtils.isNotBlank(parentAlbum)) {
-			try {
-				refreshAlbumFolderDates(parentAlbum, false);
-			} catch (Exception e) {
-				LOGGER.warn("Failed refreshing album dates after media update " + mediaId, e);
-			}
-		}
+		refreshAlbumDatesForParent(saved.getFolderPath());
 		return toDto(saved);
 	}
 
@@ -1612,16 +1617,8 @@ public class PhotoService {
 	 * generated thumbnail when present.
 	 */
 	public void deleteMedia(UUID id) throws Exception {
-		Document document = documentService.getById(id);
-		if (document == null || document.isFolder()) {
-			throw new IllegalArgumentException("Photo not found");
-		}
-		if (!isUnderPhotosRoot(document.getFolderPath())) {
-			throw new IllegalArgumentException("Document is not a photo");
-		}
-		deleteImageDerivativesIfPresent(document);
-		documentService.deleteDocument(document);
-		LOGGER.info("Deleted photo media {}", id);
+		String parentFolderPath = deleteMediaRecord(id);
+		refreshAlbumDatesForParent(parentFolderPath);
 	}
 
 	/**
@@ -1633,18 +1630,39 @@ public class PhotoService {
 			return 0;
 		}
 		int deleted = 0;
+		Set<String> parentFolderPaths = new LinkedHashSet<>();
 		for (UUID id : ids) {
 			if (id == null) {
 				continue;
 			}
 			try {
-				deleteMedia(id);
+				parentFolderPaths.add(deleteMediaRecord(id));
 				deleted++;
 			} catch (IllegalArgumentException e) {
 				LOGGER.warn("Skipping bulk delete for {}: {}", id, e.getMessage());
 			}
 		}
+		refreshAlbumDatesForParents(parentFolderPaths);
 		return deleted;
+	}
+
+	/**
+	 * Deletes one photo/video and returns its parent folder path so callers can
+	 * refresh album dates after a single delete or a batch.
+	 */
+	private String deleteMediaRecord(UUID id) throws Exception {
+		Document document = documentService.getById(id);
+		if (document == null || document.isFolder()) {
+			throw new IllegalArgumentException("Photo not found");
+		}
+		if (!isUnderPhotosRoot(document.getFolderPath())) {
+			throw new IllegalArgumentException("Document is not a photo");
+		}
+		String parentFolderPath = document.getFolderPath();
+		deleteImageDerivativesIfPresent(document);
+		documentService.deleteDocument(document);
+		LOGGER.info("Deleted photo media {}", id);
+		return parentFolderPath;
 	}
 
 	/**
@@ -1702,6 +1720,56 @@ public class PhotoService {
 		}
 		LOGGER.info("Moved {} photo media item(s) into album {}", moved, destAlbum.getFileName());
 		return moved;
+	}
+
+	private void refreshAlbumDatesForParent(String parentFolderPath) {
+		refreshAlbumDatesForParents(parentFolderPath == null ? List.of() : List.of(parentFolderPath));
+	}
+
+	private void refreshAlbumDatesForParents(Collection<String> parentFolderPaths) {
+		if (parentFolderPaths == null || parentFolderPaths.isEmpty()) {
+			return;
+		}
+		Set<String> albums = new LinkedHashSet<>();
+		for (String parentFolderPath : parentFolderPaths) {
+			String album = topLevelAlbumNameFromParent(parentFolderPath);
+			if (StringUtils.isNotBlank(album)) {
+				albums.add(album);
+			}
+		}
+		for (String album : albums) {
+			refreshAlbumFolderDatesQuietly(album, false);
+		}
+	}
+
+	private void refreshAlbumFolderDatesQuietly(String folderName, boolean refineName) {
+		if (StringUtils.isBlank(folderName)) {
+			return;
+		}
+		try {
+			refreshAlbumFolderDates(folderName, refineName);
+		} catch (Exception e) {
+			LOGGER.warn("Failed refreshing album dates for " + folderName, e);
+		}
+	}
+
+	private void clearAlbumFolderDatesIfPresent(Document folder) {
+		if (folder == null) {
+			return;
+		}
+		Map<String, Object> meta = folder.getMetaData();
+		if (meta == null || meta.isEmpty()) {
+			return;
+		}
+		if (!meta.containsKey(PhotoDateMetadata.DATE_FROM_KEY) && !meta.containsKey(PhotoDateMetadata.DATE_TO_KEY)) {
+			return;
+		}
+		Map<String, Object> updated = new LinkedHashMap<>(meta);
+		updated.remove(PhotoDateMetadata.DATE_FROM_KEY);
+		updated.remove(PhotoDateMetadata.DATE_TO_KEY);
+		folder.setMetaData(updated);
+		documentService.updateDocument(folder);
+		LOGGER.info("Cleared album dates on folder {} because no dated media remain", folder.getFileName());
 	}
 
 	private static String topLevelAlbumNameFromParent(String parentFolderPath) {
@@ -2293,10 +2361,10 @@ public class PhotoService {
 	 * Photos get place/name/people (and other non-date form fields) from the
 	 * upload. Folder uploads also keep those on the folder. When the user changes
 	 * folder From/To, each photo is stamped with that From day; otherwise each
-	 * photo keeps its own EXIF capture date when present.
+	 * photo keeps its own capture date from EXIF or a camera-style file name.
 	 */
 	private Map<String, Object> buildFileMeta(Map<String, Object> uploadMeta, boolean hasFolderPaths, byte[] bytes,
-		boolean applyFolderFromToPhotos) {
+		String fileName, boolean applyFolderFromToPhotos) {
 		Map<String, Object> fileMeta = new LinkedHashMap<>();
 		if (uploadMeta != null && !uploadMeta.isEmpty()) {
 			if (!hasFolderPaths) {
@@ -2326,11 +2394,15 @@ public class PhotoService {
 
 		boolean formHasDates = fileMeta.containsKey(PhotoDateMetadata.DATE_FROM_KEY)
 			|| fileMeta.containsKey(PhotoDateMetadata.DATE_TO_KEY);
-		Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(bytes);
+		Optional<LocalDate> capture = ImageCaptureDates.readCaptureDate(bytes, fileName);
 		if (capture.isPresent() && (hasFolderPaths || !formHasDates)) {
 			String iso = capture.get().toString();
 			fileMeta.put(PhotoDateMetadata.DATE_FROM_KEY, iso);
 			fileMeta.put(PhotoDateMetadata.DATE_TO_KEY, iso);
+		} else if (hasFolderPaths) {
+			// Folder uploads must never keep an album From–To range on the photo.
+			fileMeta.remove(PhotoDateMetadata.DATE_FROM_KEY);
+			fileMeta.remove(PhotoDateMetadata.DATE_TO_KEY);
 		}
 
 		return fileMeta.isEmpty() ? null : fileMeta;
@@ -2533,6 +2605,7 @@ public class PhotoService {
 		documentService.hydrateDocuments(under);
 		AlbumDateRange covered = albumDateCoverage(under).get(folderFullPath(folder));
 		if (covered == null || (covered.from() == null && covered.to() == null)) {
+			clearAlbumFolderDatesIfPresent(folder);
 			if (refineName) {
 				refineAlbumFolderNameAfterDatesIfIdle(topFolderName);
 			}

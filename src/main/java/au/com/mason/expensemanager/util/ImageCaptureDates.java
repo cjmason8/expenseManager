@@ -7,6 +7,8 @@ import java.time.format.DateTimeParseException;
 import java.util.Date;
 import java.util.Optional;
 import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -19,6 +21,10 @@ import com.drew.metadata.mp4.Mp4Directory;
 public final class ImageCaptureDates {
 
 	private static final DateTimeFormatter EXIF_DATE = DateTimeFormatter.ofPattern("yyyy:MM:dd");
+	private static final DateTimeFormatter COMPACT_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
+	/** Camera-style names such as 20191005_162129.jpg or IMG_20191005.jpg. */
+	private static final Pattern FILE_NAME_DATE = Pattern
+		.compile("(?<!\\d)((?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01]))(?!\\d)");
 
 	private ImageCaptureDates() {
 	}
@@ -66,12 +72,47 @@ public final class ImageCaptureDates {
 		return Optional.empty();
 	}
 
+	/**
+	 * Capture date from EXIF/MP4 metadata, then from a camera-style file name.
+	 */
+	public static Optional<LocalDate> readCaptureDate(byte[] imageBytes, String fileName) {
+		Optional<LocalDate> fromBytes = readCaptureDate(imageBytes);
+		if (fromBytes.isPresent()) {
+			return fromBytes;
+		}
+		return readDateFromFileName(fileName);
+	}
+
+	public static Optional<LocalDate> readDateFromFileName(String fileName) {
+		if (StringUtils.isBlank(fileName)) {
+			return Optional.empty();
+		}
+		String base = fileName;
+		int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+		if (slash >= 0 && slash < base.length() - 1) {
+			base = base.substring(slash + 1);
+		}
+		Matcher matcher = FILE_NAME_DATE.matcher(base);
+		if (!matcher.find()) {
+			return Optional.empty();
+		}
+		try {
+			return Optional.of(LocalDate.parse(matcher.group(1), COMPACT_DATE));
+		} catch (DateTimeParseException ignored) {
+			return Optional.empty();
+		}
+	}
+
 	static Optional<LocalDate> parseExifDate(String value) {
 		if (StringUtils.isBlank(value) || value.length() < 10) {
 			return Optional.empty();
 		}
 		try {
-			return Optional.of(LocalDate.parse(value.substring(0, 10), EXIF_DATE));
+			LocalDate date = LocalDate.parse(value.substring(0, 10), EXIF_DATE);
+			if (date.getYear() < 1900) {
+				return Optional.empty();
+			}
+			return Optional.of(date);
 		} catch (DateTimeParseException ignored) {
 			return Optional.empty();
 		}

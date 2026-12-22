@@ -101,6 +101,9 @@ public class DocumentService {
 		document.setFolderPath(parentFolderPath);
 		if (uploadType.equals("documents") || uploadType.equals("photos")) {
 			setMetadata(path, document);
+			if (uploadType.equals("photos")) {
+				stripInheritedPhotoDates(document);
+			}
 		}
 		if (isMaintenanceFolder(parentFolderPath)) {
 			Map<String, Object> metaData = document.getMetaData() == null
@@ -150,6 +153,7 @@ public class DocumentService {
 		document.setOriginalFileName(originalName);
 		document.setFolderPath(parent);
 		setMetadata(parent, document);
+		stripInheritedPhotoDates(document);
 		if (extraMetaData != null && !extraMetaData.isEmpty()) {
 			Map<String, Object> metaData = document.getMetaData() == null
 				? new LinkedHashMap<>()
@@ -359,7 +363,23 @@ public class DocumentService {
 			return;
 		}
 		hydrateDocument(parent);
-		document.setMetaData(parent.getMetaData());
+		if (parent.getMetaData() != null) {
+			document.setMetaData(new LinkedHashMap<>(parent.getMetaData()));
+		}
+	}
+
+	/**
+	 * Album dateFrom/dateTo describe the folder timeline. Photos keep their own
+	 * capture date and must not inherit that range.
+	 */
+	private static void stripInheritedPhotoDates(Document document) {
+		if (document == null || document.getMetaData() == null || document.getMetaData().isEmpty()) {
+			return;
+		}
+		Map<String, Object> metaData = new LinkedHashMap<>(document.getMetaData());
+		metaData.remove(PhotoDateMetadata.DATE_FROM_KEY);
+		metaData.remove(PhotoDateMetadata.DATE_TO_KEY);
+		document.setMetaData(metaData);
 	}
 
 	public Document createDirectory(Document directory) {
