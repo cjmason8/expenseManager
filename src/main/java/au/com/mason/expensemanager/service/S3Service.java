@@ -153,9 +153,15 @@ public class S3Service {
 		if (op.equals(np)) {
 			return;
 		}
-		List<String> keys = listKeysInTree(op);
+		movePrefixKeys(op, np);
+		// Thumbnail jobs can still write to the old prefix while the first pass runs.
+		movePrefixKeys(op, np);
+	}
+
+	private void movePrefixKeys(String oldPrefix, String newPrefix) {
+		List<String> keys = listKeysInTree(oldPrefix);
 		for (String key : keys) {
-			String destKey = mapKeyUnderRename(key, op, np);
+			String destKey = mapKeyUnderRename(key, oldPrefix, newPrefix);
 			ensureFolderMarkersForKey(destKey);
 			s3Client.copyObject(CopyObjectRequest.builder().sourceBucket(bucket).sourceKey(key)
 				.destinationBucket(bucket).destinationKey(destKey).build());

@@ -13,11 +13,12 @@ import org.apache.commons.lang3.StringUtils;
 /**
  * Disambiguates top-level photo album folder names.
  * <ul>
- * <li>Camping-style / place albums: month-year suffix (e.g.
- * {@code Camping Lerderderg} → {@code Camping Lerderderg May 2026} /
- * {@code Camping Lerderderg Oct 2026}).</li>
- * <li>Trip + year albums: part numbers (e.g. {@code Asia 2025} →
- * {@code Asia 2025 - Part 1} / {@code Asia 2025 - Part 2}).</li>
+ * <li>Camping albums (the word {@code Camping} is in the name): month-year
+ * suffix (e.g. {@code Camping Lerderderg} → {@code Camping Lerderderg May 2026}
+ * / {@code Camping Lerderderg Oct 2026}).</li>
+ * <li>Other albums, including trip place names: part numbers (e.g.
+ * {@code Asia 2025}, {@code Thailand Phillipines} → {@code - Part 1} /
+ * {@code - Part 2}).</li>
  * </ul>
  */
 public final class PhotoAlbumNaming {
@@ -31,6 +32,8 @@ public final class PhotoAlbumNaming {
 		Pattern.CASE_INSENSITIVE);
 	/** Trip title ending in a calendar year, e.g. {@code Asia 2025}. */
 	private static final Pattern TRIP_YEAR = Pattern.compile("^(.+?)\\s+(\\d{4})$");
+	/** Camping albums use month-year suffixes, e.g. {@code Camping Lerderderg}. */
+	private static final Pattern CAMPING_WORD = Pattern.compile("\\bcamping\\b", Pattern.CASE_INSENSITIVE);
 	private static final Pattern MONTH_TOKEN = Pattern.compile("^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$",
 		Pattern.CASE_INSENSITIVE);
 
@@ -156,8 +159,8 @@ public final class PhotoAlbumNaming {
 
 	/**
 	 * True when the album family is a trip title that already includes a year (e.g.
-	 * {@code Asia 2025}, {@code Tonga Fiji New Zealand 2015 - Part 1}), so
-	 * disambiguation should use Part numbers instead of month-year suffixes.
+	 * {@code Asia 2025}, {@code Tonga Fiji New Zealand 2015 - Part 1}). Year is not
+	 * required for Part numbering; non-camping albums use Parts either way.
 	 */
 	public static boolean isTripYearAlbum(String folderName) {
 		String base = normalizeAlbumKey(folderName);
@@ -172,6 +175,23 @@ public final class PhotoAlbumNaming {
 		int lastSpace = beforeYear.lastIndexOf(' ');
 		String lastToken = lastSpace < 0 ? beforeYear : beforeYear.substring(lastSpace + 1);
 		return !MONTH_TOKEN.matcher(lastToken).matches();
+	}
+
+	/**
+	 * True when the album name contains the word {@code Camping}, so a second
+	 * upload of the same name uses month-year suffixes.
+	 */
+	public static boolean isCampingAlbum(String folderName) {
+		String base = normalizeAlbumKey(folderName);
+		return StringUtils.isNotBlank(base) && CAMPING_WORD.matcher(base).find();
+	}
+
+	/**
+	 * Non-camping albums use Part numbers on collision, including place-name trips
+	 * such as {@code Asia 2025}, {@code Thailand}, {@code Tonga Fiji}.
+	 */
+	public static boolean isTripAlbum(String folderName) {
+		return StringUtils.isNotBlank(normalizeAlbumKey(folderName)) && !isCampingAlbum(folderName);
 	}
 
 	/**

@@ -1143,11 +1143,12 @@ public class PhotoService {
 	/**
 	 * Picks a top-level album folder name for a new upload.
 	 * <p>
-	 * Trip + year albums ({@code Asia 2025}): on collision, rename the plain album
-	 * to {@code - Part 1} and allocate {@code - Part 2}, {@code - Part 3}, …
+	 * Camping albums: existing plain folder gets a month-year suffix and the new
+	 * album gets a month-year suffix from {@code incomingMeta}.
 	 * <p>
-	 * Other albums (e.g. Camping): existing plain folder gets a month-year suffix
-	 * and the new album gets a month-year suffix from {@code incomingMeta}.
+	 * Other albums ({@code Asia 2025}, {@code Thailand}, {@code Tonga Fiji}): on
+	 * collision, rename the plain album to {@code - Part 1} and allocate
+	 * {@code - Part 2}, {@code - Part 3}, …
 	 */
 	String allocateDisambiguatedAlbumFolder(String requested, Map<String, Object> incomingMeta) {
 		String requestedName = StringUtils.trimToEmpty(requested);
@@ -1155,14 +1156,14 @@ public class PhotoService {
 			throw new IllegalArgumentException("Album folder name is required");
 		}
 		String base = PhotoAlbumNaming.normalizeAlbumKey(requestedName);
-		if (PhotoAlbumNaming.isTripYearAlbum(base)) {
-			return allocateTripYearAlbumFolder(base);
+		if (PhotoAlbumNaming.isCampingAlbum(base)) {
+			return allocateMonthYearAlbumFolder(requestedName, base, incomingMeta);
 		}
-		return allocateMonthYearAlbumFolder(requestedName, base, incomingMeta);
+		return allocateTripYearAlbumFolder(base);
 	}
 
 	/**
-	 * Trip + year disambiguation: first album keeps the plain name; further uploads
+	 * Part-number disambiguation: first album keeps the plain name; further uploads
 	 * promote the plain folder to Part 1 and take the next free Part N. Slash and
 	 * space title variants are one family; new Part names are always path-safe.
 	 */
@@ -1331,13 +1332,13 @@ public class PhotoService {
 	}
 
 	/**
-	 * After album dates are known, rename a plain family member so it carries a
-	 * month-year suffix when related dated albums already exist. Trip + year albums
-	 * use Part numbers instead and are left alone here.
+	 * After album dates are known, rename a plain Camping album so it carries a
+	 * month-year suffix when related dated albums already exist. Other albums use
+	 * Part numbers instead and are left alone here.
 	 */
 	void refineAlbumFolderNameAfterDates(String folderName) {
-		if (StringUtils.isBlank(folderName) || PhotoAlbumNaming.hasMonthYearSuffix(folderName)
-			|| PhotoAlbumNaming.isTripYearAlbum(folderName) || PhotoAlbumNaming.hasPartSuffix(folderName)) {
+		if (StringUtils.isBlank(folderName) || !PhotoAlbumNaming.isCampingAlbum(folderName)
+			|| PhotoAlbumNaming.hasMonthYearSuffix(folderName) || PhotoAlbumNaming.hasPartSuffix(folderName)) {
 			return;
 		}
 		Document folder = documentDao.getFolder(PHOTOS_ROOT, folderName);
@@ -1982,9 +1983,19 @@ public class PhotoService {
 		if (document == null || document.getId() == null || !VideoPlaybacks.isMovFileName(document.getFileName())) {
 			return;
 		}
-		Object lock = movPlaybackLocks.computeIfAbsent(document.getId(), id -> new Object());
+		UUID movId = document.getId();
+		Object lock = movPlaybackLocks.computeIfAbsent(movId, id -> new Object());
 		synchronized (lock) {
 			try {
+				try {
+					document = documentService.getById(movId);
+				} catch (Exception e) {
+					LOGGER.warn("Could not reload MOV path for " + movId, e);
+					return;
+				}
+				if (document == null) {
+					return;
+				}
 				String playbackKey = VideoPlaybacks.playbackKey(document.getFilePath());
 				if (s3Service.objectExists(playbackKey)) {
 					return;
@@ -2011,7 +2022,7 @@ public class PhotoService {
 					cleanupTempDir(tempDir);
 				}
 			} finally {
-				movPlaybackLocks.remove(document.getId(), lock);
+				movPlaybackLocks.remove(movId, lock);
 			}
 		}
 	}
@@ -2163,9 +2174,19 @@ public class PhotoService {
 		if (document == null || document.getId() == null || !isVideoDocument(document)) {
 			return;
 		}
-		Object lock = videoThumbnailLocks.computeIfAbsent(document.getId(), id -> new Object());
+		UUID videoId = document.getId();
+		Object lock = videoThumbnailLocks.computeIfAbsent(videoId, id -> new Object());
 		synchronized (lock) {
 			try {
+				try {
+					document = documentService.getById(videoId);
+				} catch (Exception e) {
+					LOGGER.warn("Could not reload video path for " + videoId, e);
+					return;
+				}
+				if (document == null) {
+					return;
+				}
 				String thumbKey = ImageThumbnails.thumbnailKey(document.getFilePath());
 				if (s3Service.objectExists(thumbKey)) {
 					return;
@@ -2193,7 +2214,7 @@ public class PhotoService {
 					cleanupTempDir(tempDir);
 				}
 			} finally {
-				videoThumbnailLocks.remove(document.getId(), lock);
+				videoThumbnailLocks.remove(videoId, lock);
 			}
 		}
 	}
@@ -2211,16 +2232,17 @@ public class PhotoService {
 
 	private void storeImageDerivatives(UUID id, String filePath, byte[] imageBytes) {
 		try {
+			String currentPath = currentMediaFilePath(id, filePath);
 			Optional<byte[]> thumb = ImageThumbnails.createJpegThumbnail(imageBytes);
 			if (thumb.isPresent()) {
-				s3Service.putObject(ImageThumbnails.thumbnailKey(filePath), thumb.get(),
+				s3Service.putObject(ImageThumbnails.thumbnailKey(currentPath), thumb.get(),
 					ImageThumbnails.THUMB_CONTENT_TYPE);
 			} else {
 				LOGGER.info("No thumbnail generated for photo {}", id);
 			}
 			Optional<byte[]> preview = ImageThumbnails.createJpegPreview(imageBytes);
 			if (preview.isPresent()) {
-				s3Service.putObject(ImageThumbnails.previewKey(filePath), preview.get(),
+				s3Service.putObject(ImageThumbnails.previewKey(currentPath), preview.get(),
 					ImageThumbnails.PREVIEW_CONTENT_TYPE);
 			} else {
 				LOGGER.info("No preview generated for photo {}", id);
@@ -2228,6 +2250,25 @@ public class PhotoService {
 		} catch (Exception e) {
 			LOGGER.warn("Failed to create image derivatives for photo " + id, e);
 		}
+	}
+
+	/**
+	 * Album folders can be renamed while thumbnail jobs are still queued. Always
+	 * write derivatives beside the photo's current path.
+	 */
+	private String currentMediaFilePath(UUID id, String fallbackPath) {
+		if (id == null) {
+			return fallbackPath;
+		}
+		try {
+			Document current = documentService.getById(id);
+			if (current != null && StringUtils.isNotBlank(current.getFilePath())) {
+				return current.getFilePath();
+			}
+		} catch (Exception e) {
+			LOGGER.warn("Could not reload photo path for " + id, e);
+		}
+		return fallbackPath;
 	}
 
 	private void ensurePhotosRoot() {

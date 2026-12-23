@@ -99,6 +99,33 @@ class PhotoAlbumNamingTest {
 		assertFalse(PhotoAlbumNaming.isTripYearAlbum("Camping Lerderderg May 2026"));
 		assertFalse(PhotoAlbumNaming.isTripYearAlbum("Camping Heathcote"));
 		assertFalse(PhotoAlbumNaming.isTripYearAlbum("Sunrises and Sunsets"));
+		assertFalse(PhotoAlbumNaming.isTripYearAlbum("Thailand Phillipines Chris 50th trip"));
+	}
+
+	@Test
+	void isCampingAlbum_detectsCampingWordOnly() {
+		assertTrue(PhotoAlbumNaming.isCampingAlbum("Camping Lerderderg"));
+		assertTrue(PhotoAlbumNaming.isCampingAlbum("Camping Lerderderg May 2026"));
+		assertTrue(PhotoAlbumNaming.isCampingAlbum("camping Heathcote"));
+		assertFalse(PhotoAlbumNaming.isCampingAlbum("Sarah Camp"));
+		assertFalse(PhotoAlbumNaming.isCampingAlbum("Thailand Phillipines Chris 50th trip"));
+		assertFalse(PhotoAlbumNaming.isCampingAlbum("Asia 2025"));
+		assertFalse(PhotoAlbumNaming.isCampingAlbum("Sunrises and Sunsets"));
+	}
+
+	@Test
+	void isTripAlbum_usesPartNumbersUnlessCamping() {
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Asia 2025"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Japan/Singapore/Hong Kong 2025"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Thailand/Phillipines Chris 50th trip"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Thailand"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Europe"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Tonga Fiji New Zealand 2015"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Sunrises and Sunsets"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Christmas"));
+		assertTrue(PhotoAlbumNaming.isTripAlbum("Christmas 2024"));
+		assertFalse(PhotoAlbumNaming.isTripAlbum("Camping Lerderderg"));
+		assertFalse(PhotoAlbumNaming.isTripAlbum("Camping Lerderderg May 2026"));
 	}
 
 	@Test
