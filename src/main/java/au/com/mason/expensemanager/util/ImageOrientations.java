@@ -7,9 +7,13 @@ import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
 
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
 import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.ImageOutputStream;
 
 import com.drew.imaging.ImageMetadataReader;
 import com.drew.metadata.Metadata;
@@ -23,6 +27,8 @@ public final class ImageOrientations {
 
 	public record NormalizedImage(byte[] bytes, String contentType, boolean changed) {
 	}
+
+	private static final float UPRIGHT_JPEG_QUALITY = 0.95f;
 
 	private ImageOrientations() {
 	}
@@ -42,11 +48,31 @@ public final class ImageOrientations {
 		}
 
 		BufferedImage upright = applyOrientation(source, orientation);
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		if (!ImageIO.write(upright, "jpg", out)) {
+		byte[] encoded = writeHighQualityJpeg(upright);
+		if (encoded == null) {
 			return new NormalizedImage(imageBytes, preferredContentType, false);
 		}
-		return new NormalizedImage(out.toByteArray(), "image/jpeg", true);
+		return new NormalizedImage(encoded, "image/jpeg", true);
+	}
+
+	/** The upright copy replaces the original, so avoid ImageIO's 0.75 default. */
+	private static byte[] writeHighQualityJpeg(BufferedImage image) throws IOException {
+		Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+		if (!writers.hasNext()) {
+			return null;
+		}
+		ImageWriter writer = writers.next();
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		try (ImageOutputStream output = ImageIO.createImageOutputStream(out)) {
+			ImageWriteParam param = writer.getDefaultWriteParam();
+			param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+			param.setCompressionQuality(UPRIGHT_JPEG_QUALITY);
+			writer.setOutput(output);
+			writer.write(null, new IIOImage(image, null, null), param);
+		} finally {
+			writer.dispose();
+		}
+		return out.toByteArray();
 	}
 
 	/**
