@@ -234,7 +234,7 @@ public class PhotosController {
 		byte[] body = photoService.getThumbnailBytes(id);
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.parseMediaType(photoService.getThumbnailContentType(id)));
-		headers.setCacheControl("private, max-age=86400");
+		headers.setCacheControl("private, no-cache, must-revalidate");
 		LOGGER.info("leaving PhotosController thumbnail - " + id);
 		return new ResponseEntity<>(body, headers, HttpStatus.OK);
 	}
@@ -245,7 +245,7 @@ public class PhotosController {
 		byte[] body = photoService.getPreviewBytes(id);
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.parseMediaType(photoService.getPreviewContentType(id)));
-		headers.setCacheControl("private, max-age=86400");
+		headers.setCacheControl("private, no-cache, must-revalidate");
 		LOGGER.info("leaving PhotosController preview - " + id + " bytes=" + body.length);
 		return new ResponseEntity<>(body, headers, HttpStatus.OK);
 	}
@@ -286,7 +286,7 @@ public class PhotosController {
 
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.parseMediaType(contentType));
-		headers.setCacheControl("private, max-age=3600");
+		headers.setCacheControl("private, no-cache, must-revalidate");
 		headers.set(HttpHeaders.CONTENT_DISPOSITION,
 			"inline; filename=\"" + sanitizeFileName(document.getFileName()) + "\"");
 		if (contentLength >= 0) {

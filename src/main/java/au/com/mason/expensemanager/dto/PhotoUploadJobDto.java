@@ -22,6 +22,8 @@ public class PhotoUploadJobDto {
 	private int totalCount;
 	private int uploadedCount;
 	private int failedCount;
+	/** Files already in the album, counted in uploadedCount but not saved again. */
+	private int skippedCount;
 	private int pendingCount;
 	private int percentComplete;
 	private LocalDateTime created;

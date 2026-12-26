@@ -1087,6 +1087,27 @@ public class PhotoService {
 		}
 	}
 
+	/**
+	 * A skipped file was already in the album, so its photo was created before this
+	 * upload job. Those files are included in uploadedCount.
+	 */
+	private int countSkippedJobFiles(PhotoUploadJob job) {
+		if (job == null || job.getId() == null || job.getCreated() == null) {
+			return 0;
+		}
+		int skipped = 0;
+		for (PhotoUploadJobFile jobFile : photoUploadJobFileDao.findByJobId(job.getId())) {
+			if (jobFile.getStatus() != PhotoUploadJobFileStatus.UPLOADED) {
+				continue;
+			}
+			Document existing = findExistingForRelativePath(jobFile.getRelativePath());
+			if (existing != null && existing.getCreated() != null && existing.getCreated().isBefore(job.getCreated())) {
+				skipped++;
+			}
+		}
+		return skipped;
+	}
+
 	private void refreshJobCompletion(PhotoUploadJob job) {
 		if (job.getStatus() != PhotoUploadJobStatus.IN_PROGRESS) {
 			return;
@@ -1108,6 +1129,7 @@ public class PhotoService {
 		dto.setTotalCount(job.getTotalCount());
 		dto.setUploadedCount(job.getUploadedCount());
 		dto.setFailedCount(job.getFailedCount());
+		dto.setSkippedCount(countSkippedJobFiles(job));
 		dto.setPendingCount(job.getPendingCount());
 		int settled = job.getUploadedCount() + job.getFailedCount();
 		dto.setPercentComplete(
