@@ -1710,6 +1710,7 @@ public class PhotoService {
 			destAlbum = documentService.createPhotosDirectory(PHOTOS_ROOT, requested, null);
 		}
 		String destParent = folderFullPath(destAlbum);
+		documentService.hydrateDocument(destAlbum);
 		Set<String> sourceAlbumNames = new LinkedHashSet<>();
 		int moved = 0;
 		for (UUID id : ids) {
@@ -1728,6 +1729,7 @@ public class PhotoService {
 				}
 				String fileName = uniqueMediaFileNameInFolder(destParent, document.getFileName(), document.getId());
 				moveMediaToFolder(document, destParent, fileName);
+				renameMovedPhoto(document, destAlbum);
 				moved++;
 			} catch (IllegalArgumentException | IllegalStateException e) {
 				LOGGER.warn("Skipping bulk move for {}: {}", id, e.getMessage());
@@ -1743,6 +1745,32 @@ public class PhotoService {
 		}
 		LOGGER.info("Moved {} photo media item(s) into album {}", moved, destAlbum.getFileName());
 		return moved;
+	}
+
+	/**
+	 * Keyword search matches the photo name, so a moved photo takes the destination
+	 * album name and drops the name it had in the album it left.
+	 */
+	private void renameMovedPhoto(Document document, Document destAlbum) {
+		String albumName = destAlbum.getFileName();
+		if (destAlbum.getMetaData() != null && destAlbum.getMetaData().get(META_NAME_KEY) != null
+			&& StringUtils.isNotBlank(String.valueOf(destAlbum.getMetaData().get(META_NAME_KEY)))) {
+			albumName = String.valueOf(destAlbum.getMetaData().get(META_NAME_KEY)).trim();
+		} else {
+			Map<String, Object> folderMeta = destAlbum.getMetaData() == null
+				? new LinkedHashMap<>()
+				: new LinkedHashMap<>(destAlbum.getMetaData());
+			folderMeta.put(META_NAME_KEY, albumName);
+			destAlbum.setMetaData(folderMeta);
+			documentService.updateDocument(destAlbum);
+		}
+		documentService.hydrateDocument(document);
+		Map<String, Object> metaData = document.getMetaData() == null
+			? new LinkedHashMap<>()
+			: new LinkedHashMap<>(document.getMetaData());
+		metaData.put(META_NAME_KEY, albumName);
+		document.setMetaData(metaData);
+		documentService.updateDocument(document);
 	}
 
 	private void refreshAlbumDatesForParent(String parentFolderPath) {
