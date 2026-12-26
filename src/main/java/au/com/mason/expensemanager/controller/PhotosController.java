@@ -30,6 +30,7 @@ import au.com.mason.expensemanager.dto.PhotoBulkDeleteDto;
 import au.com.mason.expensemanager.dto.PhotoBulkMoveDto;
 import au.com.mason.expensemanager.dto.PhotoGoogleShareImportDto;
 import au.com.mason.expensemanager.dto.PhotoOneDriveShareImportDto;
+import au.com.mason.expensemanager.dto.PhotoRotateDto;
 import au.com.mason.expensemanager.dto.PhotoSearchResultsDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobCreateDto;
 import au.com.mason.expensemanager.dto.PhotoUploadJobDto;
@@ -189,6 +190,15 @@ public class PhotosController {
 		DocumentDto updated = photoService.updateMedia(id, photo.getMetaDataChunk());
 		LOGGER.info("leaving PhotosController updatePhoto - " + id);
 		return updated;
+	}
+
+	@PostMapping(value = "/photos/{id}/rotate", produces = "application/json", consumes = "application/json")
+	DocumentDto rotatePhoto(@PathVariable UUID id, @RequestBody PhotoRotateDto request) throws Exception {
+		int degrees = request == null ? 0 : request.getDegrees();
+		LOGGER.info("entering PhotosController rotatePhoto - " + id + " degrees=" + degrees);
+		DocumentDto rotated = photoService.rotateMedia(id, degrees);
+		LOGGER.info("leaving PhotosController rotatePhoto - " + id);
+		return rotated;
 	}
 
 	@DeleteMapping(value = "/photos/{id}", produces = "application/json")

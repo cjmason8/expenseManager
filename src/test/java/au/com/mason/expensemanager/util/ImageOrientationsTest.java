@@ -61,6 +61,31 @@ class ImageOrientationsTest {
 		assertTrue(normalized.bytes().length > defaultQuality.size() * 1.3);
 	}
 
+	@Test
+	void rotate_turnsPhotoClockwiseAndKeepsItUpright() throws Exception {
+		BufferedImage source = new BufferedImage(40, 20, BufferedImage.TYPE_INT_RGB);
+		for (int y = 0; y < 4; y++) {
+			for (int x = 0; x < 4; x++) {
+				source.setRGB(x, y, 0xFF0000);
+			}
+		}
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		ImageIO.write(source, "jpg", out);
+
+		byte[] rotated = ImageOrientations.rotate(out.toByteArray(), 1);
+		BufferedImage image = ImageIO.read(new ByteArrayInputStream(rotated));
+		assertEquals(20, image.getWidth());
+		assertEquals(40, image.getHeight());
+		// Top-left moves to the top-right corner after a clockwise turn.
+		int rgb = image.getRGB(18, 1);
+		assertTrue((rgb >> 16 & 0xFF) > 200 && (rgb >> 8 & 0xFF) < 60);
+
+		BufferedImage back = ImageIO.read(new ByteArrayInputStream(ImageOrientations.rotate(rotated, 3)));
+		assertEquals(40, back.getWidth());
+		assertEquals(20, back.getHeight());
+		assertEquals(1, ImageOrientations.readOrientation(rotated));
+	}
+
 	/** Inserts a minimal EXIF segment holding only the Orientation tag. */
 	private static byte[] withOrientation(byte[] jpeg, int orientation) {
 		byte[] exif = {(byte) 0xFF, (byte) 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1,

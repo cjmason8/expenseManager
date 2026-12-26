@@ -55,6 +55,28 @@ public final class ImageOrientations {
 		return new NormalizedImage(encoded, "image/jpeg", true);
 	}
 
+	/**
+	 * Clockwise quarter turns for a manual rotate: 1 = 90, 2 = 180, 3 = 270.
+	 * Applies any remaining EXIF orientation first so the result matches what is
+	 * displayed.
+	 */
+	public static byte[] rotate(byte[] imageBytes, int clockwiseQuarterTurns) throws IOException {
+		BufferedImage source = readImage(imageBytes);
+		if (source == null) {
+			throw new IOException("Image could not be decoded");
+		}
+		BufferedImage upright = applyOrientation(source, readOrientation(imageBytes));
+		BufferedImage rotated = upright;
+		for (int i = 0; i < Math.floorMod(clockwiseQuarterTurns, 4); i++) {
+			rotated = applyOrientation(rotated, 6);
+		}
+		byte[] encoded = writeHighQualityJpeg(rotated);
+		if (encoded == null) {
+			throw new IOException("Image could not be saved as JPEG");
+		}
+		return encoded;
+	}
+
 	/** The upright copy replaces the original, so avoid ImageIO's 0.75 default. */
 	private static byte[] writeHighQualityJpeg(BufferedImage image) throws IOException {
 		Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");

@@ -2086,6 +2086,29 @@ public class PhotoService {
 	}
 
 	/**
+	 * Rotate the stored photo and rebuild its thumbnail and preview. The saved
+	 * photo replaces the current one, so a JPEG is written at the same high quality
+	 * used when straightening uploads.
+	 */
+	public DocumentDto rotateMedia(UUID mediaId, int degrees) throws Exception {
+		if (Math.floorMod(degrees, 90) != 0 || degrees == 0 || Math.floorMod(degrees, 360) == 0) {
+			throw new IllegalArgumentException("Degrees must be 90, -90 or 180");
+		}
+		Document document = requirePhotosImage(mediaId);
+		String sourceKey = resolveMediaSourceKey(document);
+		byte[] rotated = ImageOrientations.rotate(s3Service.getObjectAsBytes(sourceKey),
+			Math.floorMod(degrees, 360) / 90);
+		s3Service.putObject(document.getFilePath(), rotated, ImageThumbnails.THUMB_CONTENT_TYPE);
+		deleteImageDerivativesIfPresent(document);
+		storeImageDerivatives(mediaId, document.getFilePath(), rotated);
+		if (!sourceKey.equals(document.getFilePath())) {
+			deleteObjectIfPresent(sourceKey);
+		}
+		LOGGER.info("Rotated photo {} by {} degrees", mediaId, degrees);
+		return toDto(document);
+	}
+
+	/**
 	 * Screen-sized JPEG for viewing. Avoids downloading multi‑MB camera originals
 	 * just to display a photo.
 	 */
